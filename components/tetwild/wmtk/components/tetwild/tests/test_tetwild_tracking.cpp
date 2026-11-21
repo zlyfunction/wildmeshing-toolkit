@@ -543,11 +543,13 @@ TEST_CASE("tetwild-volume-history-memory-route", "[tetwild][tracking]" + release
 TEST_CASE("tetwild-volume-coarse-round-trip", "[tetwild][tracking]" + release_only)
 {
     // A known limitation, pinned (docs/tracking.md, "Volumes"). On an input this coarse -- the
-    // icosahedron split once, 42 vertices -- the insertion leaves tets that the positions the
-    // volume history holds, the exact ones rounded to doubles, turn flat or inverted
-    // (VolumeMapStats::inverted_ops): the tets there overlap, a position is in two, and a point
-    // mapped there and back can come back off, by up to the size of the tets around. Every
-    // operation maps, and the other points come back to a rounding.
+    // icosahedron split once, 42 vertices -- the optimization makes tets around vertices not
+    // rounded yet that are about 1e-17 of a regular tet thick: positive exactly, as the volume
+    // history now holds them (VolumeMapStats::inverted_ops is 0), but a point that the maps send
+    // into one cannot be held there in doubles, and mapped back it can come back off, by up to
+    // the size of the tets around. Every operation maps, and the other points come back to a
+    // rounding. (Before the history held exact positions those tets were flat or turned over at
+    // the roundings: 17 of 3000 off, the worst by 1.3%; with them, 15, the worst by 1.7%.)
     nlohmann::json options = small_volume_run();
     options["input"] = "sphere";
     options["length_rel"] = 0.3;
@@ -590,9 +592,85 @@ TEST_CASE("tetwild-volume-coarse-round-trip", "[tetwild][tracking]" + release_on
     }
     const auto stats = t.map().stats();
     CHECK(stats.failed == 0);
-    CHECK(stats.inverted_ops > 0);
-    // 17 of 3000 off, the worst by 1.3% of the diagonal, and 61 such operations, when this was
-    // written; the bounds leave room for another platform's run
+    CHECK(stats.inverted_ops == 0);
+    // 15 of 3000 off, the worst by 1.7% of the diagonal, when this was last measured; the
+    // bounds leave room for another platform's run
     CHECK(off < pts.size() / 50);
     CHECK(worst < 0.05);
+}
+
+TEST_CASE("tetwild-volume-round-trip-culprit", "[.tetwild-culprit]")
+{
+    // For diagnosis: the coarse run above; for each point that does not come back, the first
+    // operation after which mapping there and back no longer returns it.
+    nlohmann::json options = small_volume_run();
+    options["input"] = "sphere";
+    options["length_rel"] = 0.3;
+    options["eps_rel"] = 0.02;
+    options["eps_simplify_rel"] = 0.01;
+    options["max_iterations"] = 1;
+    options["preserve_topology"] = true;
+    const auto [outputs, report] = tetwild::tetwild(options, {{"sphere", icosphere(1, 1)}});
+    const auto sh = history::SurfaceHistory::from_bytes(report.at("history").get_binary());
+    const auto vh = history::VolumeHistory::from_bytes(report.at("volume_history").get_binary());
+    const MeshData& start = outputs.at("history_input");
+    const auto& T = start.cell(CellType::Tetrahedron).connectivity;
+    const double diagonal = (start.V.colwise().maxCoeff() - start.V.colwise().minCoeff()).norm();
+    std::mt19937 rng(1);
+    std::uniform_real_distribution<double> u(0.05, 1);
+    std::vector<tracking::VolumePoint> pts;
+    for (int i = 0; i < 3000; ++i) {
+        const Eigen::Index r = Eigen::Index(rng() % uint32_t(T.rows()));
+        Eigen::Vector4d b(u(rng), u(rng), u(rng), u(rng));
+        b /= b.sum();
+        tracking::VolumePoint p;
+        p.position.setZero();
+        for (int k = 0; k < 4; ++k) p.position += b[k] * start.V.row(T(r, k)).transpose();
+        pts.push_back(p);
+    }
+    auto prefix = [&](size_t n) {
+        history::VolumeHistory h = vh;
+        h.edits.resize(n);
+        h.surface.reset();
+        return h;
+    };
+    const auto off_after = [&](size_t n, const std::vector<size_t>& which) {
+        const tracking::VolumeMap m(sh, prefix(n));
+        std::vector<tracking::VolumePoint> q;
+        for (const size_t i : which) q.push_back(pts[i]);
+        auto there = m.to_output(q);
+        auto back = m.to_input(there);
+        std::vector<char> off(which.size());
+        for (size_t k = 0; k < which.size(); ++k) {
+            off[k] = (back[k].position - q[k].position).norm() / diagonal > 1e-9;
+        }
+        return off;
+    };
+    std::vector<size_t> all(pts.size());
+    for (size_t i = 0; i < pts.size(); ++i) all[i] = i;
+    const auto off_all = off_after(vh.edits.size(), all);
+    std::vector<size_t> bad;
+    for (size_t i = 0; i < pts.size(); ++i) {
+        if (off_all[i]) bad.push_back(i);
+    }
+    WARN(bad.size() << " points off of " << pts.size() << ", " << vh.edits.size() << " operations");
+    const tracking::VolumeMap full(sh, vh);
+    for (const size_t i : bad) {
+        size_t lo = 0, hi = vh.edits.size(); // off after hi, not after lo
+        while (hi - lo > 1) {
+            const size_t mid = (lo + hi) / 2;
+            (off_after(mid, {i})[0] ? hi : lo) = mid;
+        }
+        const auto& e = vh.edits[hi - 1];
+        std::string kinds;
+        for (const auto& k : full.op_kinds(hi - 1)) kinds += k + " ";
+        WARN("point " << i << ": first off after operation " << hi - 1 << " (op " << int(e.op)
+                      << ", " << e.tets.size() << " tets): " << kinds);
+        if (i == bad.front() || std::getenv("CULPRIT_TRACE_ALL")) {
+            // the point where it is before that operation, then through it
+            const tracking::VolumeMap m(sh, prefix(hi - 1));
+            const auto at = m.to_output({pts[i]});
+            WARN(full.trace(hi - 1, at[0].position));
+        }
+    }
 }

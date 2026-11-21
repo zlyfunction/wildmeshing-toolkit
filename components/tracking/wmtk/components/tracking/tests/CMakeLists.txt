@@ -19,6 +19,7 @@ set(SRC_FILES
     test_tracking.cpp
     test_volume_map.cpp
     test_volume_ops.cpp
+    test_volume_atlas.cpp
 )
 
 target_sources(wmtk_test_${COMPONENT_NAME} PRIVATE ${SRC_FILES})

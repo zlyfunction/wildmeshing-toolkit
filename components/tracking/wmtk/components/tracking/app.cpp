@@ -755,7 +755,13 @@ void run(nlohmann::json json_params, io::ComponentIO& component_io)
                                               resolve_path(root, output_tet_mesh).string()));
         }
         component_io.result.second =
-            volume_info(h, std::move(volume), in, out, json_params["samples"]);
+            volume_info(
+                h,
+                std::move(volume),
+                in,
+                out,
+                json_params["samples"],
+                volume_map_options(json_params));
         return;
     }
     if (json_params["operation"] == "map_volume") {

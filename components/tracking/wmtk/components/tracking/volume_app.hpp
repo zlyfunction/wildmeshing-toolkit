@@ -1,5 +1,7 @@
 #pragma once
 
+#include "VolumeMap.hpp"
+
 #include <wmtk/MeshData.hpp>
 #include <wmtk/history/History.hpp>
 #include <wmtk/history/VolumeHistory.hpp>
@@ -23,7 +25,10 @@ nlohmann::json volume_info(
     history::VolumeHistory volume,
     const MeshData* tet_mesh,
     const MeshData* output_tet_mesh,
-    size_t samples);
+    size_t samples,
+    const VolumeMapOptions& options = {});
+/// The map options of the tracking app's json: collapse_atlas.
+VolumeMapOptions volume_map_options(const nlohmann::json& json_params);
 /// The tracking app's `map_volume` (file route only): maps the points of the file `points`.
 void map_volume_points(
     const history::SurfaceHistory& h,

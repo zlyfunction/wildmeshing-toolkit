@@ -36,7 +36,7 @@ VolumeMap load_map(
         "loaded {} operations around the tracked surface, {} regions",
         vh.edits.size(),
         vh.regions.size());
-    return VolumeMap(h, std::move(vh));
+    return VolumeMap(h, std::move(vh), volume_map_options(json_params));
 }
 
 void log_stats(const VolumeMap& map)
@@ -50,6 +50,15 @@ void log_stats(const VolumeMap& map)
         s.real_pairs,
         s.fallback_pairs,
         s.decompositions);
+    if (s.atlas_pairs + s.atlas_refused > 0) {
+        logger().info(
+            "collapse sides mapped by the exact atlas: {}; tried and refused: {}; tracked "
+            "faces off the surface map's by at most {:.2g} of an operation's size",
+            s.atlas_pairs,
+            s.atlas_refused,
+            s.atlas_cap_deviation);
+        for (const auto& [why, n] : s.atlas_refusals) logger().info("  atlas refused {}: {}", n, why);
+    }
     for (const auto& [why, n] : s.failures) logger().warn("  {} operation(s): {}", n, why);
     logger().info("operation maps kept for later calls: {}, {:.1f} MB", s.kept, s.kept_bytes / 1e6);
     if (s.surface_not_kept > 0) {
@@ -82,12 +91,30 @@ double percentile(std::vector<double> x, const double p)
 
 } // namespace
 
+VolumeMapOptions volume_map_options(const nlohmann::json& json_params)
+{
+    VolumeMapOptions o;
+    if (!json_params.contains("collapse_atlas")) return o;
+    const std::string a = json_params["collapse_atlas"];
+    if (a == "never") {
+        o.collapse_atlas = VolumeMapOptions::Atlas::never;
+    } else if (a == "fallback") {
+        o.collapse_atlas = VolumeMapOptions::Atlas::fallback;
+    } else if (a == "first") {
+        o.collapse_atlas = VolumeMapOptions::Atlas::first;
+    } else {
+        log_and_throw_error("collapse_atlas: never, fallback or first, not {}", a);
+    }
+    return o;
+}
+
 nlohmann::json volume_info(
     const history::SurfaceHistory& h,
     history::VolumeHistory volume,
     const MeshData* tet_mesh,
     const MeshData* output_tet_mesh,
-    const size_t n)
+    const size_t n,
+    const VolumeMapOptions& options)
 {
     igl::Timer timer;
     timer.start();
@@ -98,7 +125,7 @@ nlohmann::json volume_info(
     nlohmann::json report;
     report["operations"] = volume.edits.size();
     report["regions"] = volume.regions;
-    const VolumeMap map(h, std::move(volume));
+    const VolumeMap map(h, std::move(volume), options);
     report["build_time_sec"] = timer.getElapsedTimeInSec();
     logger().info(
         "surface map and tracked faces in {:.3}s; memory {} MB",

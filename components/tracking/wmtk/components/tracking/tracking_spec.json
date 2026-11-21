@@ -25,7 +25,8 @@
       "collapse_patch",
       "log_file",
       "volume_history",
-      "samples"
+      "samples",
+      "collapse_atlas"
     ]
   },
   {
@@ -161,5 +162,12 @@
     "type": "int",
     "default": 1000,
     "doc": "volume: how many points to sample near the tracked surface of tet_mesh."
+  },
+  {
+    "pointer": "/collapse_atlas",
+    "type": "string",
+    "options": ["never", "fallback", "first"],
+    "default": "never",
+    "doc": "volume, map_volume: where the exact collapse atlas maps a side of a collapse of a tracked vertex (VolumeMapOptions::collapse_atlas). never; fallback: where the radial map on the side's real geometry cannot, in place of the fallback embeddings and the chord decomposition; first: before the radial map. The atlas lays the flattened umbrella out as the surface map does, so the tracked surface maps as the surface map maps it, and it maps in exact rationals."
   }
 ]

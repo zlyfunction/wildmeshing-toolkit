@@ -18,6 +18,8 @@ set(SRC_FILES
 	volume_complex.cpp
 	volume_geometry.hpp
 	volume_geometry.cpp
+	volume_atlas.hpp
+	volume_atlas.cpp
 	volume_io.hpp
 	volume_io.cpp
 	volume_app.hpp

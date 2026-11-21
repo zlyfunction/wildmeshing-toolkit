@@ -919,8 +919,19 @@ void TetOptimizerMesh::record_surface_history(const std::string& metadata)
 
 void TetOptimizerMesh::record_volume_history()
 {
-    m_recorded_volume =
-        start_volume_history([this](size_t v) { return m_vertex_attribute.at(v).m_posf; });
+    m_recorded_volume = start_volume_history(
+        [this](size_t v) { return m_vertex_attribute.at(v).m_posf; },
+        // a vertex not rounded yet: its exact position, which its tets are positive at
+        [this](size_t v) -> std::optional<history::ExactPoint> {
+            const auto& a = m_vertex_attribute.at(v);
+            if (!a.m_exact.stored()) return std::nullopt;
+            const Vector3r p = a.pos();
+            if (p[0] == Rational(a.m_posf[0]) && p[1] == Rational(a.m_posf[1]) &&
+                p[2] == Rational(a.m_posf[2])) {
+                return std::nullopt; // stored, but a double after all
+            }
+            return history::ExactPoint{{p[0], p[1], p[2]}};
+        });
 }
 
 std::optional<std::vector<uint8_t>> TetOptimizerMesh::finish_volume_history(

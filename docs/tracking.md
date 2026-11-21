@@ -747,11 +747,18 @@ the one it ends at.
     `ComponentIO::save_volume_history` writes on the file route and returns as
     `report["volume_history"]` on the memory route. simwild names the tags as its mesh files
     label them (`io::collect_tags`), so a tet's groups give its region.
-  - **The file.** `"WMTKVOLH"`, version 2, in the varints and doubles of `BinaryIO.hpp` (the
+  - **The file.** `"WMTKVOLH"`, version 3, in the varints and doubles of `BinaryIO.hpp` (the
     layout is in `VolumeHistory.cpp`), with the key of its surface history: its number of edits
     and a hash of them (`surface_key`), which the map checks. `read_history` and
     `write_history` take it as they take a surface's (`is_volume_history`); `to_bytes()` /
     `from_bytes()`, `save()` / `load()`. A damaged file throws: every edit is checked as read.
+  - **Exact positions** (version 3; version 2 files, which have none, are read still). tetwild's
+    and simwild's vertices not rounded yet after the insertion have exact rational positions,
+    and their tets are positive there, not always at the doubles. The recorder keeps a vertex's
+    exact position where it is not its double (`VolumeEdit::exact`, and `moved_exact` for a
+    move), written again only when it changes. The map then locates points in that operation's
+    tets exactly and places them at the exact positions, rounded once, so its tets do not
+    overlap there (`inverted_ops` counts only what is flat or turned over exactly).
 - **The map** (`VolumeMap`, `VolumeMap.{hpp,cpp}`, with `volume_complex` and
   `volume_geometry`). Per operation and region, pairs of patches, before and after, each
   embedded star-shaped -- its real geometry when it is, else a fallback (`spherical`, then a

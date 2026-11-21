@@ -13,8 +13,11 @@ namespace wmtk::history {
 
 namespace {
 
-// Layout (version 2). Counts and ids are unsigned LEB128 varints, a position three f64, a tag a
-// zigzag varint, a surface vertex its id plus one (0: none).
+// Layout (version 3). Counts and ids are unsigned LEB128 varints, a position three f64, a tag a
+// zigzag varint, a surface vertex its id plus one (0: none), an exact position three rationals,
+// each a sign byte (0: zero, 1: positive, 2: negative) and, unless zero, its numerator's and its
+// denominator's magnitudes as a count of bytes and the bytes, most significant first. Version 2
+// is version 3 without exact positions (no flag 8, no byte per moved vertex); it is read still.
 //
 //   "WMTKVOLH" u32 version
 //   surface_edit_offset
@@ -27,8 +30,9 @@ namespace {
 //           vertex's id; the first's from 0), u8 flags, and what the flags say follows --
 //           1: its position (else the last one written for the id),
 //           2: its surface vertex before (else the last one written for the id, none at first),
-//           4: its surface vertex after (else the one before)
-//       n_moved, then per moved vertex: local id, position
+//           4: its surface vertex after (else the one before),
+//           8 (with 1): its exact position, after the position, which is then its rounding
+//       n_moved, then per moved vertex: local id, position, u8 1 and its exact position, or 0
 //       n_tets, then per tet: 4 local ids, region
 //       n_op_vertices, their local ids
 //       u8 derived: 1 for a collapse whose tets after are its tets before, those with the removed
@@ -38,7 +42,9 @@ namespace {
 //       n_added, then per added tet: 4 local ids, region
 // A vertex's surface vertex after an edit is what the next edit takes as its last one.
 constexpr char kMagic[8] = {'W', 'M', 'T', 'K', 'V', 'O', 'L', 'H'};
-constexpr uint32_t kVersion = 2;
+constexpr uint32_t kVersion = 3;
+/// The oldest version read.
+constexpr uint32_t kOldestVersion = 2;
 
 using detail::Reader;
 using detail::unzigzag;
@@ -66,9 +72,80 @@ std::array<size_t, 4> key_of(std::array<size_t, 4> t)
 struct Known
 {
     Eigen::Vector3d position = Eigen::Vector3d::Constant(std::numeric_limits<double>::quiet_NaN());
+    std::optional<ExactPoint> exact;
     uint64_t surface = kNoVertex;
     bool written = false;
 };
+
+void put_magnitude(Writer& w, mpz_srcptr z)
+{
+    std::vector<char> buf((mpz_sizeinbase(z, 2) + 7) / 8 + 1);
+    size_t n = 0;
+    mpz_export(buf.data(), &n, 1, 1, 1, 0, z);
+    w.varint(n);
+    w.bytes(buf.data(), n);
+}
+
+void put_exact(Writer& w, const ExactPoint& p)
+{
+    for (const Rational& q : p) {
+        const int s = mpq_sgn(q.value);
+        w.byte(s == 0 ? 0 : (s > 0 ? 1 : 2));
+        if (s == 0) continue;
+        put_magnitude(w, mpq_numref(q.value));
+        put_magnitude(w, mpq_denref(q.value));
+    }
+}
+
+ExactPoint get_exact(Reader& r)
+{
+    ExactPoint p;
+    for (Rational& q : p) {
+        const uint8_t s = r.byte();
+        if (s > 2) r.corrupt();
+        if (s == 0) {
+            q = Rational(0.);
+            continue;
+        }
+        // both magnitudes read before any is made, so a damaged file leaks nothing
+        std::array<std::vector<char>, 2> buf;
+        for (auto& b : buf) {
+            b.resize(r.count());
+            r.bytes(b.data(), b.size());
+            // no leading zero byte: a magnitude is written in as few bytes as it takes
+            if (b.empty() || b[0] == 0) r.corrupt();
+        }
+        mpz_t num, den;
+        mpz_init(num);
+        mpz_init(den);
+        mpz_import(num, buf[0].size(), 1, 1, 1, 0, buf[0].data());
+        mpz_import(den, buf[1].size(), 1, 1, 1, 0, buf[1].data());
+        if (s == 2) mpz_neg(num, num);
+        mpq_set_num(q.value, num);
+        mpq_set_den(q.value, den);
+        mpq_canonicalize(q.value);
+        mpz_clear(num);
+        mpz_clear(den);
+    }
+    return p;
+}
+
+bool same_exact(const std::optional<ExactPoint>& a, const std::optional<ExactPoint>& b)
+{
+    if (a.has_value() != b.has_value()) return false;
+    if (!a) return true;
+    for (int k = 0; k < 3; ++k) {
+        if (!((*a)[k] == (*b)[k])) return false;
+    }
+    return true;
+}
+
+std::optional<ExactPoint> exact_of(const std::map<uint32_t, ExactPoint>& m, const uint32_t v)
+{
+    const auto it = m.find(v);
+    if (it == m.end()) return std::nullopt;
+    return it->second;
+}
 
 /// A collapse's tets removed and added, from its tets before alone: those holding the removed
 /// vertex go; of them, the ones without the kept vertex come back with it in the removed one's
@@ -135,6 +212,15 @@ const char* malformed(const VolumeEdit& e, const size_t n_regions)
     for (const auto& [v, x] : e.moved) {
         if (v >= nv) return "moves a vertex it does not have";
         if (!x.allFinite()) return "moves a vertex to a position that is not a number";
+    }
+    for (const auto& [v, x] : e.exact) {
+        if (v >= nv) return "has an exact position of a vertex it does not have";
+    }
+    for (const auto& [v, x] : e.moved_exact) {
+        const bool moves = std::any_of(e.moved.begin(), e.moved.end(), [v = v](const auto& m) {
+            return m.first == v;
+        });
+        if (!moves) return "has an exact position for a vertex it does not move";
     }
     const auto bad_tet = [nv](const std::array<uint32_t, 4>& t) {
         for (int a = 0; a < 4; ++a) {
@@ -204,18 +290,22 @@ void encode(
         const uint64_t id = ids[v];
         if (id >= known.size()) known.resize(id + 1);
         Known& k = known[id];
+        const std::optional<ExactPoint> ex = exact_of(e.exact, uint32_t(v));
         uint8_t flags = 0;
-        if (!k.written || k.position != e.positions[v]) flags |= 1;
+        if (!k.written || k.position != e.positions[v] || !same_exact(k.exact, ex)) flags |= 1;
+        if ((flags & 1) && ex) flags |= 8;
         if (e.surface_before[v] != k.surface) flags |= 2;
         if (e.surface_after[v] != e.surface_before[v]) flags |= 4;
         w.varint(zigzag(int64_t(id) - int64_t(previous)));
         previous = id;
         w.byte(flags);
         if (flags & 1) w.position(e.positions[v]);
+        if (flags & 8) put_exact(w, *ex);
         if (flags & 2) w.varint(plus_one(e.surface_before[v]));
         if (flags & 4) w.varint(plus_one(e.surface_after[v]));
         k.written = true;
         k.position = e.positions[v];
+        k.exact = ex;
         k.surface = e.surface_after[v];
     }
     // a moved vertex is last where it moved to
@@ -223,7 +313,11 @@ void encode(
     for (const auto& [v, x] : e.moved) {
         w.varint(v);
         w.position(x);
+        const std::optional<ExactPoint> ex = exact_of(e.moved_exact, v);
+        w.byte(ex ? 1 : 0);
+        if (ex) put_exact(w, *ex);
         known[ids[v]].position = x;
+        known[ids[v]].exact = ex;
     }
     w.varint(e.tets.size());
     for (size_t k = 0; k < e.tets.size(); ++k) {
@@ -243,7 +337,7 @@ void encode(
     }
 }
 
-VolumeEdit decode(Reader& r, std::vector<Known>& known, const size_t n_regions)
+VolumeEdit decode(Reader& r, std::vector<Known>& known, const size_t n_regions, const uint32_t version)
 {
     VolumeEdit e;
     const uint8_t op = r.byte();
@@ -262,8 +356,14 @@ VolumeEdit decode(Reader& r, std::vector<Known>& known, const size_t n_regions)
         if (id >= known.size()) known.resize(id + 1);
         Known& k = known[id];
         const uint8_t flags = r.byte();
-        if (flags & 1) k.position = r.position();
+        if (flags > 15 || (version < 3 && (flags & 8)) || ((flags & 8) && !(flags & 1))) r.corrupt();
+        if (flags & 1) {
+            k.position = r.position();
+            k.exact.reset();
+        }
+        if (flags & 8) k.exact = get_exact(r);
         if (!(flags & 1) && !k.written) r.corrupt();
+        if (k.exact) e.exact[uint32_t(e.positions.size())] = *k.exact;
         const uint64_t before = (flags & 2) ? minus_one(r.varint()) : k.surface;
         const uint64_t after = (flags & 4) ? minus_one(r.varint()) : before;
         e.vertices.push_back(id);
@@ -287,7 +387,15 @@ VolumeEdit decode(Reader& r, std::vector<Known>& known, const size_t n_regions)
     for (auto& [v, x] : e.moved) {
         v = local();
         x = r.position();
+        std::optional<ExactPoint> ex;
+        if (version >= 3) {
+            const uint8_t has = r.byte();
+            if (has > 1) r.corrupt();
+            if (has) ex = get_exact(r);
+        }
+        if (ex) e.moved_exact[v] = *ex;
         known[e.vertices[v]].position = x;
+        known[e.vertices[v]].exact = ex;
     }
     e.tets.resize(r.count(5));
     e.regions.resize(e.tets.size());
@@ -352,14 +460,15 @@ std::vector<VolumeEdit> decode_all(
     const uint8_t* end,
     const size_t n,
     const size_t n_regions,
-    const std::string& name)
+    const std::string& name,
+    const uint32_t version)
 {
     Reader r(p, end, "volume history", name);
     std::vector<Known> known;
     std::vector<VolumeEdit> edits;
     edits.reserve(n);
     for (size_t k = 0; k < n; ++k) {
-        edits.push_back(decode(r, known, n_regions));
+        edits.push_back(decode(r, known, n_regions, version));
         if (const char* why = malformed(edits.back(), n_regions)) {
             log_and_throw_error("volume history: {} is corrupt: edit {} {}", name, k, why);
         }
@@ -385,6 +494,8 @@ VolumeHistory parse(const std::vector<uint8_t>& bytes, const std::string& name)
     if (!is_volume_history(bytes, name)) {
         log_and_throw_error("volume history: {} is not a volume history", name);
     }
+    uint32_t version = 0;
+    std::memcpy(&version, bytes.data() + sizeof(kMagic), sizeof(version));
     Reader r(
         bytes.data() + sizeof(kMagic) + 4,
         bytes.data() + bytes.size(),
@@ -410,7 +521,7 @@ VolumeHistory parse(const std::vector<uint8_t>& bytes, const std::string& name)
         h.tag_names[t] = r.string(r.count());
     }
     const uint64_t n = r.count(4);
-    h.edits = decode_all(r.at(), bytes.data() + bytes.size(), n, h.regions.size(), name);
+    h.edits = decode_all(r.at(), bytes.data() + bytes.size(), n, h.regions.size(), name, version);
     return h;
 }
 
@@ -426,12 +537,13 @@ bool is_volume_history(const std::vector<uint8_t>& bytes, const std::string& nam
     }
     Reader r(bytes.data() + sizeof(kMagic), bytes.data() + bytes.size(), "volume history", name);
     const uint32_t version = r.get<uint32_t>();
-    if (version != kVersion) {
+    if (version < kOldestVersion || version > kVersion) {
         log_and_throw_error(
-            "volume history: {} has version {}; this build reads version {} only, so the "
+            "volume history: {} has version {}; this build reads versions {} to {} only, so the "
             "history has to be recorded again",
             name,
             version,
+            kOldestVersion,
             kVersion);
     }
     return true;
@@ -493,6 +605,32 @@ std::vector<Eigen::Vector3d> VolumeEdit::positions_after() const
 {
     std::vector<Eigen::Vector3d> p = positions;
     for (const auto& [v, x] : moved) p[v] = x;
+    return p;
+}
+
+std::vector<ExactPoint> VolumeEdit::exact_positions() const
+{
+    std::vector<ExactPoint> p(positions.size());
+    for (size_t v = 0; v < positions.size(); ++v) {
+        if (const auto it = exact.find(uint32_t(v)); it != exact.end()) {
+            p[v] = it->second;
+        } else {
+            for (int k = 0; k < 3; ++k) p[v][k] = Rational(positions[v][k]);
+        }
+    }
+    return p;
+}
+
+std::vector<ExactPoint> VolumeEdit::exact_positions_after() const
+{
+    std::vector<ExactPoint> p = exact_positions();
+    for (const auto& [v, x] : moved) {
+        if (const auto it = moved_exact.find(v); it != moved_exact.end()) {
+            p[v] = it->second;
+        } else {
+            for (int k = 0; k < 3; ++k) p[v][k] = Rational(x[k]);
+        }
+    }
     return p;
 }
 
@@ -581,22 +719,30 @@ void VolumeRecorder::commit(
     for (size_t k = 0; k < before.vertices.size(); ++k) {
         local.emplace(before.vertices[k], uint32_t(e.positions.size()));
         mesh_vertex.push_back(before.vertices[k]);
+        if (!before.exact.empty() && before.exact[k]) {
+            e.exact[uint32_t(e.positions.size())] = *before.exact[k];
+        }
         e.positions.push_back(before.positions[k]);
         e.surface_before.push_back(before.surface[k]);
         e.surface_after.push_back(kNoVertex);
     }
     for (size_t k = 0; k < after.vertices.size(); ++k) {
         const auto [it, fresh] = local.emplace(after.vertices[k], uint32_t(e.positions.size()));
+        const std::optional<ExactPoint> ex =
+            after.exact.empty() ? std::nullopt : after.exact[k];
         if (fresh) { // a vertex only the tets after hold: it was not there before
             mesh_vertex.push_back(after.vertices[k]);
+            if (ex) e.exact[uint32_t(e.positions.size())] = *ex;
             e.positions.push_back(after.positions[k]);
             e.surface_before.push_back(kNoVertex);
             e.surface_after.push_back(after.surface[k]);
             continue;
         }
         e.surface_after[it->second] = after.surface[k];
-        if (after.positions[k] != e.positions[it->second]) {
+        if (after.positions[k] != e.positions[it->second] ||
+            !same_exact(ex, exact_of(e.exact, it->second))) {
             e.moved.emplace_back(it->second, after.positions[k]);
+            if (ex) e.moved_exact[it->second] = *ex;
         }
     }
     const auto to_local = [&local](const std::array<size_t, 4>& t) {
@@ -668,7 +814,8 @@ VolumeHistory VolumeRecorder::history() const
         m_bytes.data() + m_bytes.size(),
         m_count,
         m_regions.size(),
-        "the recorder");
+        "the recorder",
+        kVersion);
     return h;
 }
 

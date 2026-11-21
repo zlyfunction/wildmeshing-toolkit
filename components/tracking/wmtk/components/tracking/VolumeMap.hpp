@@ -42,6 +42,14 @@ struct VolumeMapStats
     size_t real_pairs = 0, fallback_pairs = 0;
     /// Collapses mapped through the decomposition that splits chords.
     size_t decompositions = 0;
+    /// Sides of collapses mapped by the exact atlas (VolumeMapOptions::collapse_atlas), and
+    /// sides it was tried on and could not map (they go the other ways).
+    size_t atlas_pairs = 0, atlas_refused = 0;
+    std::map<std::string, size_t> atlas_refusals;
+    /// The largest distance, over the size of the operation, between where an atlas pair and
+    /// the surface map's cell take a point of a tracked face (both map it the same way, up to
+    /// the cell's rounding): checked on a few points of each face when the pair is built.
+    double atlas_cap_deviation = 0;
     /// Operations whose map is a bijection of the volume that does not keep the tracked surface:
     /// a face the surface map's cells map lies inside a patch, not on its boundary -- at the
     /// boundary of an open sheet, where both sides of the surface are one side of the patch, or
@@ -66,6 +74,20 @@ struct VolumeMapStats
 /// How a VolumeMap keeps what it builds.
 struct VolumeMapOptions
 {
+    /// Where the exact collapse atlas (volume_atlas.hpp) maps a side of a collapse of a tracked
+    /// vertex: never; where the radial map on the side's real geometry cannot, in place of the
+    /// fallback embeddings and the chord decomposition; or first, before the radial map. The
+    /// atlas lays the flattened face out as the surface map's cell lays out the umbrella, so the
+    /// tracked faces map as the surface map maps them, and it maps in exact rationals. A side it
+    /// cannot map (no single cell over the side's umbrella, a chord at the survivor, no lift)
+    /// goes the other ways.
+    enum class Atlas
+    {
+        never,
+        fallback,
+        first
+    };
+    Atlas collapse_atlas = Atlas::never;
     /// The operations' maps are built when points first go through them, and kept, for the
     /// points of later calls, up to about this many bytes in all; past it, those used longest
     /// ago are dropped, to be built again if needed. 0 keeps none past the call that built it.
@@ -121,6 +143,22 @@ public:
     /// The kinds of the patch pairs operation k's map is made of ("single", "move", "swap
     /// side", a decomposition's steps, ...); none if it cannot be built. For tests and reports.
     std::vector<std::string> op_kinds(size_t k) const;
+
+    /// For diagnosis: operation k's map alone, on `samples` random points of the tets its pairs
+    /// change. Per point: the kinds of the pairs that mapped it, joined by '+', whether one of
+    /// them is on a fallback embedding, the map's conformal distortion and Jacobian determinant
+    /// there (central differences), and how far mapping the image back lands from the point,
+    /// over the operation's size. Points whose differences leave the operation's tets are left
+    /// out. Empty if the operation has no map.
+    struct ProbePoint
+    {
+        std::string kinds;
+        bool fallback = false;
+        double conformal = 0, det = 0, roundtrip = 0;
+    };
+    std::vector<ProbePoint> probe(size_t k, size_t samples, unsigned seed) const;
+    /// For diagnosis: point x through operation k alone, there and back, step by step.
+    std::string trace(size_t k, const Eigen::Vector3d& x) const;
 
     /// One operation's map, and its tracked faces before and after (in VolumeMap.cpp).
     struct OpMap;

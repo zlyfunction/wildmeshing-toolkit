@@ -72,6 +72,91 @@ TEST_CASE("volume-history-save-load", "[volume_map]")
     CHECK(f.positions_after()[1] == Eigen::Vector3d(0.5, 0, 0));
 }
 
+TEST_CASE("volume-history-exact-positions", "[volume_map]")
+{
+    // Exact positions -- an application's vertices not rounded yet -- are kept through the bytes,
+    // before and where a vertex moves, written again only when they change; version 2 bytes,
+    // which have none, are read still.
+    using R = wmtk::Rational;
+    const auto q = [](int n, int d) { return R(double(n)) / R(double(d)); };
+    history::VolumeHistory h;
+    h.regions = {{}};
+    history::VolumeEdit e;
+    e.op = history::VolumeOp::collapse;
+    e.first_edit = 0;
+    e.n_edits = 1;
+    e.vertices = {10, 11, 12, 13, 14};
+    const history::ExactPoint third = {{q(1, 3), q(-2, 7), q(5, 11)}};
+    const history::ExactPoint big = {{q(123456789, 1000003) * q(987654321, 1000033), R(0.), q(-1, 1)}};
+    e.positions = {
+        {third[0].to_double(), third[1].to_double(), third[2].to_double()},
+        {1, 0, 0},
+        {0, 1, 0},
+        {0, 0, 1},
+        {1, 1, 1}};
+    e.exact[0] = third;
+    e.surface_before = {0, 1, 2, 3, 4};
+    e.surface_after = {history::kNoVertex, 1, 2, 3, 4};
+    e.tets = {{{0, 1, 2, 3}}, {{1, 2, 3, 4}}};
+    e.regions = {0, 0};
+    e.op_vertices = {0, 1};
+    e.removed = {0};
+    h.edits.push_back(e);
+    // the same vertices again: vertex 0's exact position unchanged (not written again), vertex 4
+    // moved to an exact one
+    history::VolumeEdit m;
+    m.op = history::VolumeOp::smooth;
+    m.first_edit = 1;
+    m.n_edits = 1;
+    m.vertices = e.vertices;
+    m.positions = e.positions;
+    m.exact = e.exact;
+    m.surface_before = {0, 1, 2, 3, 4};
+    m.surface_after = m.surface_before;
+    m.moved = {{4, Eigen::Vector3d(big[0].to_double(), 0, -1)}};
+    m.moved_exact[4] = big;
+    m.tets = e.tets;
+    m.regions = e.regions;
+    m.op_vertices = {4};
+    h.edits.push_back(m);
+    const auto g = history::VolumeHistory::from_bytes(h.to_bytes());
+    REQUIRE(g.edits.size() == 2);
+    const auto same = [](const history::ExactPoint& a, const history::ExactPoint& b) {
+        return a[0] == b[0] && a[1] == b[1] && a[2] == b[2];
+    };
+    for (size_t k = 0; k < 2; ++k) {
+        const auto& f = g.edits[k];
+        REQUIRE(f.exact.size() == 1);
+        CHECK(same(f.exact.at(0), third));
+        CHECK(f.has_exact());
+        CHECK(same(f.exact_positions()[0], third));
+        CHECK(same(f.exact_positions()[1], {{R(1.), R(0.), R(0.)}}));
+    }
+    REQUIRE(g.edits[1].moved_exact.size() == 1);
+    CHECK(same(g.edits[1].moved_exact.at(4), big));
+    CHECK(same(g.edits[1].exact_positions_after()[4], big));
+    CHECK(g.edits[0].moved_exact.empty());
+
+    // version 2: no exact positions, no byte per moved vertex
+    history::VolumeHistory old = h;
+    for (auto& x : old.edits) {
+        x.exact.clear();
+        x.moved_exact.clear();
+        x.moved.clear();
+    }
+    std::vector<uint8_t> bytes = old.to_bytes();
+    const uint32_t v2 = 2;
+    std::memcpy(bytes.data() + 8, &v2, sizeof(v2));
+    const auto o = history::VolumeHistory::from_bytes(bytes);
+    REQUIRE(o.edits.size() == 2);
+    CHECK_FALSE(o.edits[0].has_exact());
+    CHECK(o.edits[1].positions == old.edits[1].positions);
+    // a version 2 file with flag 8 is damaged
+    std::vector<uint8_t> v3 = h.to_bytes();
+    std::memcpy(v3.data() + 8, &v2, sizeof(v2));
+    CHECK_THROWS_AS(history::VolumeHistory::from_bytes(v3), std::runtime_error);
+}
+
 TEST_CASE("volume-history-bytes", "[volume_map]")
 {
     // A volume history in memory is the bytes of its file, as a surface history is: what the

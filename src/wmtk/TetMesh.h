@@ -662,10 +662,13 @@ public:
      * the tracked surface (wmtk/history/VolumeHistory.hpp): what a map of the volume needs. The
      * surface history must be recording; a volume history is its own choice, since it takes far
      * more room. `position(v)` is called as start_surface_history()'s is; a tet's region is its
-     * tet_tags().
+     * tet_tags(). `exact(v)`, if given, is called alike: vertex v's exact position where
+     * `position(v)` only rounds it (a vertex not rounded yet), else none; the history keeps it,
+     * so a map of the volume sees the tets as positive as the application does.
      */
     std::shared_ptr<history::VolumeRecorder> start_volume_history(
-        std::function<Eigen::Vector3d(size_t)> position);
+        std::function<Eigen::Vector3d(size_t)> position,
+        std::function<std::optional<history::ExactPoint>(size_t)> exact = nullptr);
     /// Stop recording the volume. The recorder keeps what it has.
     void stop_volume_history();
     /// The tags of tet `tid`, for a volume history: tets with the same tags form a region,
