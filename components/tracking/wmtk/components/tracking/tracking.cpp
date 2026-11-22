@@ -1,5 +1,7 @@
 #include "tracking.hpp"
 
+#include "volume_geometry.hpp"
+
 #include <wmtk/utils/Logger.hpp>
 
 #include <algorithm>
@@ -305,6 +307,11 @@ nlohmann::json stats_report(const VolumeMapStats& s)
         {"failures", s.failures},
         {"real_pairs", s.real_pairs},
         {"fallback_pairs", s.fallback_pairs},
+        {"exact_pairs", s.exact_pairs},
+        {"two_centres", s.two_centres},
+        {"tailed", s.tailed},
+        {"most_terms", s.most_terms},
+        {"uncertified", s.uncertified},
         {"decompositions", s.decompositions},
         {"surface_not_kept", s.surface_not_kept},
         {"inverted_ops", s.inverted_ops},
@@ -406,13 +413,34 @@ std::vector<TetPoint> VolumeTracking::map_points(
     const auto valid = [&](const TetPoint& p) {
         return p.tet < from.tets.size() && p.bary.allFinite();
     };
+    using Q = wmtk::Rational;
     std::vector<VolumePoint> pts(points.size());
     for (size_t i = 0; i < points.size(); ++i) {
         if (!valid(points[i])) continue;
         const auto& t = from.tets[points[i].tet];
-        Eigen::Vector3d x = Eigen::Vector3d::Zero();
-        for (int k = 0; k < 4; ++k) x += points[i].bary[k] * from.vertices[t[k]];
-        pts[i].position = x;
+        if (points[i].tail.empty()) {
+            Eigen::Vector3d x = Eigen::Vector3d::Zero();
+            for (int k = 0; k < 4; ++k) x += points[i].bary[k] * from.vertices[t[k]];
+            pts[i].position = x;
+        } else {
+            // with further terms: the point exactly, stored with as many (VolumePoint::tail)
+            volume::QPoint x = {{Q(0.), Q(0.), Q(0.)}};
+            Q sum(0.);
+            for (int k = 0; k < 4; ++k) {
+                Q b(points[i].bary[k]);
+                for (const auto& tl : points[i].tail) b = b + Q(tl[k]);
+                sum = sum + b;
+                for (int d = 0; d < 3; ++d) x[d] = x[d] + b * Q(from.vertices[t[k]][d]);
+            }
+            for (int d = 0; d < 3; ++d) x[d] = x[d] / sum;
+            pts[i].position = volume::to_d(x);
+            for (int d = 0; d < 3; ++d) x[d] = x[d] - Q(pts[i].position[d]);
+            for (size_t l = 0; l < points[i].tail.size(); ++l) {
+                const Eigen::Vector3d term = volume::to_d(x);
+                pts[i].tail.push_back(term);
+                for (int d = 0; d < 3; ++d) x[d] = x[d] - Q(term[d]);
+            }
+        }
         // its region, by the labels of the groups the file lists its tet in; else the region
         // of the tet the map finds it in
         const auto r = m_map->region_of_groups(from.group_sets[from.groups[points[i].tet]]);
@@ -443,6 +471,60 @@ std::vector<TetPoint> VolumeTracking::map_points(
             g ? locate.locate(there[i].position, *g) : locate.locate(there[i].position);
         if (t < 0) continue;
         out[i] = {uint64_t(t), b};
+        if (there[i].tail.empty()) continue;
+        // A point with further terms: its coordinates exactly, in the tet of the located one's
+        // group that holds it exactly (the located one, but for a rounding in a thin tet), as
+        // many terms as it has.
+        volume::QPoint x = volume::to_q(there[i].position);
+        for (const auto& tl : there[i].tail) {
+            for (int d = 0; d < 3; ++d) x[d] = x[d] + Q(tl[d]);
+        }
+        const auto coords = [&](const size_t tet) -> std::optional<std::array<Q, 4>> {
+            const auto& tv = to.tets[tet];
+            const auto l = volume::q_barycentric(
+                x,
+                volume::to_q(to.vertices[tv[0]]),
+                volume::to_q(to.vertices[tv[1]]),
+                volume::to_q(to.vertices[tv[2]]),
+                volume::to_q(to.vertices[tv[3]]));
+            if (!l) return std::nullopt;
+            for (const Q& c : *l) {
+                if (c.get_sign() < 0) return std::nullopt;
+            }
+            return l;
+        };
+        std::optional<std::array<Q, 4>> l = coords(size_t(t));
+        size_t tet = size_t(t);
+        if (!l) {
+            const uint32_t group = to.groups[size_t(t)];
+            const Eigen::Vector3d p = there[i].position;
+            for (size_t k = 0; k < to.tets.size() && !l; ++k) {
+                if (to.groups[k] != group) continue;
+                Eigen::Vector3d lo = to.vertices[to.tets[k][0]], hi = lo;
+                for (int c = 1; c < 4; ++c) {
+                    lo = lo.cwiseMin(to.vertices[to.tets[k][c]]);
+                    hi = hi.cwiseMax(to.vertices[to.tets[k][c]]);
+                }
+                const double m = 1e-12 * ((hi - lo).maxCoeff() + hi.cwiseAbs().maxCoeff());
+                if (((p.array() < lo.array() - m) || (p.array() > hi.array() + m)).any()) continue;
+                if ((l = coords(k))) tet = k;
+            }
+        }
+        if (!l) continue; // out of the mesh's tets exactly: the located coordinates stand
+        out[i].tet = tet;
+        std::array<Q, 4> r = *l;
+        for (int k = 0; k < 4; ++k) {
+            out[i].bary[k] = r[k].to_double();
+            r[k] = r[k] - Q(out[i].bary[k]);
+        }
+        for (size_t n = 0; n < there[i].tail.size(); ++n) {
+            Eigen::Vector4d term;
+            for (int k = 0; k < 4; ++k) {
+                term[k] = r[k].to_double();
+                r[k] = r[k] - Q(term[k]);
+            }
+            out[i].tail.push_back(term);
+        }
     }
     return out;
 }

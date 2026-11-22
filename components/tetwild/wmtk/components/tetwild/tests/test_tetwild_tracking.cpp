@@ -542,14 +542,13 @@ TEST_CASE("tetwild-volume-history-memory-route", "[tetwild][tracking]" + release
 
 TEST_CASE("tetwild-volume-coarse-round-trip", "[tetwild][tracking]" + release_only)
 {
-    // A known limitation, pinned (docs/tracking.md, "Volumes"). On an input this coarse -- the
-    // icosahedron split once, 42 vertices -- the optimization makes tets around vertices not
-    // rounded yet that are about 1e-17 of a regular tet thick: positive exactly, as the volume
-    // history now holds them (VolumeMapStats::inverted_ops is 0), but a point that the maps send
-    // into one cannot be held there in doubles, and mapped back it can come back off, by up to
-    // the size of the tets around. Every operation maps, and the other points come back to a
-    // rounding. (Before the history held exact positions those tets were flat or turned over at
-    // the roundings: 17 of 3000 off, the worst by 1.3%; with them, 15, the worst by 1.7%.)
+    // On an input this coarse -- the icosahedron split once, 42 vertices -- the optimization
+    // makes tets around vertices not rounded yet that are about 1e-17 of a regular tet thick:
+    // positive exactly, as the volume history holds them (VolumeMapStats::inverted_ops is 0).
+    // The maps keep such a tet's real geometry and evaluate it exactly, points go from one
+    // operation to the next exactly, and a point the doubles cannot carry back is mapped again
+    // in exact arithmetic and stored with a further term (VolumePoint::tail): every point comes
+    // back to a rounding. (Before: 15 of 3000 off, the worst by 1.7% of the diagonal.)
     nlohmann::json options = small_volume_run();
     options["input"] = "sphere";
     options["length_rel"] = 0.3;
@@ -575,14 +574,11 @@ TEST_CASE("tetwild-volume-coarse-round-trip", "[tetwild][tracking]" + release_on
         for (int k = 0; k < 4; ++k) x += b[k] * start.V.row(T(r, k)).transpose();
         pts.push_back(x);
     }
-    const auto there = t.map_positions(pts, true);
-    std::vector<Eigen::Vector3d> xyz;
-    std::vector<uint32_t> regions;
-    for (const auto& p : there) {
-        xyz.push_back(p.position);
-        regions.push_back(p.region);
-    }
-    const auto back = t.map_positions(xyz, false, regions);
+    // the points as the map gives them, further terms and all (VolumePoint::tail)
+    std::vector<tracking::VolumePoint> vp(pts.size());
+    for (size_t i = 0; i < pts.size(); ++i) vp[i].position = pts[i];
+    const auto there = t.map().to_output(vp);
+    const auto back = t.map().to_input(there);
     size_t off = 0;
     double worst = 0;
     for (size_t i = 0; i < pts.size(); ++i) {
@@ -591,12 +587,17 @@ TEST_CASE("tetwild-volume-coarse-round-trip", "[tetwild][tracking]" + release_on
         worst = std::max(worst, d);
     }
     const auto stats = t.map().stats();
+    UNSCOPED_INFO(
+        off << " of " << pts.size() << " off, the worst by " << worst << " of the diagonal; pairs "
+            << stats.real_pairs << " real, " << stats.fallback_pairs << " fallback, "
+            << stats.exact_pairs << " evaluated exactly; " << stats.tailed
+            << " stored with further terms (at most " << stats.most_terms << "), "
+            << stats.uncertified << " uncertified");
     CHECK(stats.failed == 0);
     CHECK(stats.inverted_ops == 0);
-    // 15 of 3000 off, the worst by 1.7% of the diagonal, when this was last measured; the
-    // bounds leave room for another platform's run
-    CHECK(off < pts.size() / 50);
-    CHECK(worst < 0.05);
+    CHECK(stats.uncertified == 0);
+    CHECK(off == 0);
+    CHECK(worst < 1e-12);
 }
 
 TEST_CASE("tetwild-volume-round-trip-culprit", "[.tetwild-culprit]")

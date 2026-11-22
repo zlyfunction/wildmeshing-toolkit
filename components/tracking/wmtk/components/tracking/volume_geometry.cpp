@@ -15,6 +15,83 @@
 
 namespace wmtk::components::tracking::volume {
 
+using Q = wmtk::Rational;
+
+QPoint to_q(const Eigen::Vector3d& x)
+{
+    return {{Q(x[0]), Q(x[1]), Q(x[2])}};
+}
+
+Eigen::Vector3d to_d(const QPoint& x)
+{
+    return Eigen::Vector3d(x[0].to_double(), x[1].to_double(), x[2].to_double());
+}
+
+QPositions to_q(const Positions& P)
+{
+    QPositions out;
+    out.reserve(P.size());
+    for (const auto& x : P) out.push_back(x.allFinite() ? to_q(x) : QPoint{});
+    return out;
+}
+
+Q qdet(const QPoint& a, const QPoint& b, const QPoint& c, const QPoint& d)
+{
+    const Q x1 = b[0] - a[0], y1 = b[1] - a[1], z1 = b[2] - a[2];
+    const Q x2 = c[0] - a[0], y2 = c[1] - a[1], z2 = c[2] - a[2];
+    const Q x3 = d[0] - a[0], y3 = d[1] - a[1], z3 = d[2] - a[2];
+    return x1 * (y2 * z3 - y3 * z2) - y1 * (x2 * z3 - x3 * z2) + z1 * (x2 * y3 - x3 * y2);
+}
+
+std::optional<std::array<Q, 4>>
+q_barycentric(const QPoint& p, const QPoint& a, const QPoint& b, const QPoint& c, const QPoint& d)
+{
+    const Q v = qdet(a, b, c, d);
+    if (v.get_sign() == 0) return std::nullopt;
+    return std::array<Q, 4>{
+        {qdet(p, b, c, d) / v, qdet(a, p, c, d) / v, qdet(a, b, p, d) / v, qdet(a, b, c, p) / v}};
+}
+
+int filtered_barycentric(
+    const Positions& P,
+    const Tet& t,
+    const Eigen::Vector3d& p,
+    const double delta,
+    Eigen::Vector4d& b)
+{
+    constexpr double eps = std::numeric_limits<double>::epsilon();
+    const std::array<Eigen::Vector3d, 4> x = {{P[t[0]], P[t[1]], P[t[2]], P[t[3]]}};
+    // det(x1 - x0, x2 - x0, x3 - x0) and a bound on its rounding error
+    const auto det = [&](const std::array<Eigen::Vector3d, 4>& y, double& err) {
+        const Eigen::Vector3d e1 = y[1] - y[0], e2 = y[2] - y[0], e3 = y[3] - y[0];
+        err = 16 * eps * e1.norm() * e2.norm() * e3.norm();
+        return e1.dot(e2.cross(e3));
+    };
+    double eV = 0;
+    const double V = det(x, eV);
+    if (!(std::abs(V) > 2 * eV)) return 0;
+    bool all_in = true;
+    double worst = 0;
+    for (int k = 0; k < 4; ++k) {
+        std::array<Eigen::Vector3d, 4> y = x;
+        y[k] = p;
+        double eD = 0;
+        const double D = det(y, eD);
+        // how far the point's rounding can move it: the opposite face's doubled area
+        const Eigen::Vector3d &u = x[(k + 1) % 4], &v = x[(k + 2) % 4], &w = x[(k + 3) % 4];
+        eD += 1.01 * delta * (v - u).cross(w - u).norm();
+        const double l = D / V;
+        const double err = 1.01 * (eD + std::abs(l) * eV) / (std::abs(V) - eV) + 4 * eps;
+        if (!std::isfinite(l) || !std::isfinite(err)) return 0;
+        if (l + err < 0) return -1;
+        if (l - err < 0) all_in = false;
+        worst = std::max(worst, err);
+        b[k] = l;
+    }
+    if (!all_in || worst > std::ldexp(1., -51)) return 0;
+    return 1;
+}
+
 int orient(
     const Eigen::Vector3d& a,
     const Eigen::Vector3d& b,
@@ -140,11 +217,30 @@ std::optional<Vid> common_vertex(const Tets& T)
 
 } // namespace
 
-std::optional<StarPatch> StarPatch::make(const Tets& T, const Positions& P)
+std::optional<StarPatch> StarPatch::make(const Tets& T, const Positions& P, const QPositions* Qp)
 {
     StarPatch S;
     S.m_T = T;
     S.m_P = P;
+    if (Qp) {
+        if (Qp->size() < P.size()) return std::nullopt;
+        S.m_Q = *Qp;
+        S.m_off.assign(P.size(), 0.);
+        for (const Vid v : vertices_of(T)) {
+            if (S.m_Q[v] == to_q(P[v])) continue;
+            S.m_off_doubles = true;
+            double d = 0;
+            for (int c = 0; c < 3; ++c) {
+                const double e = std::abs((S.m_Q[v][c] - Q(P[v][c])).to_double());
+                d = std::max(d, e + std::ldexp(e, -50) + 1e-300); // rounded up
+            }
+            S.m_off[v] = P[v].allFinite() ? d : kInf;
+        }
+    }
+    const auto sign_of = [&](const Vid a, const Vid b, const Vid c, const Vid d) {
+        return Qp ? qdet(S.m_Q[a], S.m_Q[b], S.m_Q[c], S.m_Q[d]).get_sign()
+                  : orient(P[a], P[b], P[c], P[d]);
+    };
     std::map<Tri, std::vector<Vid>> opp;
     for (const Tet& t : T) {
         for (int k = 0; k < 4; ++k) {
@@ -155,7 +251,7 @@ std::optional<StarPatch> StarPatch::make(const Tets& T, const Positions& P)
     int sign = 0;
     for (size_t k = 0; k < T.size(); ++k) {
         const Tet& t = T[k];
-        const int o = orient(P[t[0]], P[t[1]], P[t[2]], P[t[3]]);
+        const int o = sign_of(t[0], t[1], t[2], t[3]);
         if (o == 0 || (sign != 0 && o != sign)) return std::nullopt;
         sign = o;
         S.m_index.emplace_back(sorted(t), uint32_t(k));
@@ -166,10 +262,21 @@ std::optional<StarPatch> StarPatch::make(const Tets& T, const Positions& P)
         if (o.size() != 1) continue;
         S.m_F.push_back(f);
         Tri g = f;
-        if (orient(P[f[0]], P[f[1]], P[f[2]], P[o[0]]) > 0) std::swap(g[1], g[2]);
+        if (sign_of(f[0], f[1], f[2], o[0]) > 0) std::swap(g[1], g[2]);
         S.m_Fo.push_back(g);
         S.corners.push_back(P[g[0]]);
-        S.normals.push_back((P[g[1]] - P[g[0]]).cross(P[g[2]] - P[g[0]]));
+        if (Qp) {
+            // the normal exactly, rounded: its direction right even for a face of a sliver
+            const QPoint &a = S.m_Q[g[0]], &b = S.m_Q[g[1]], &c = S.m_Q[g[2]];
+            const Q x1 = b[0] - a[0], y1 = b[1] - a[1], z1 = b[2] - a[2];
+            const Q x2 = c[0] - a[0], y2 = c[1] - a[1], z2 = c[2] - a[2];
+            S.normals.push_back(Eigen::Vector3d(
+                (y1 * z2 - z1 * y2).to_double(),
+                (z1 * x2 - x1 * z2).to_double(),
+                (x1 * y2 - y1 * x2).to_double()));
+        } else {
+            S.normals.push_back((P[g[1]] - P[g[0]]).cross(P[g[2]] - P[g[0]]));
+        }
     }
     Eigen::Vector3d lo = Eigen::Vector3d::Constant(kInf), hi = -lo;
     for (const Vid v : vertices_of(T)) {
@@ -210,8 +317,18 @@ std::optional<Vid> StarPatch::interior_apex() const
 
 bool StarPatch::sees_all(const Eigen::Vector3d& s) const
 {
+    if (!s.allFinite()) return false;
+    if (has_exact()) return sees_all(to_q(s));
     for (const Tri& g : m_Fo) {
         if (orient(m_P[g[0]], m_P[g[1]], m_P[g[2]], s) >= 0) return false;
+    }
+    return true;
+}
+
+bool StarPatch::sees_all(const QPoint& s) const
+{
+    for (const Tri& g : m_Fo) {
+        if (qdet(exact(g[0]), exact(g[1]), exact(g[2]), s).get_sign() >= 0) return false;
     }
     return true;
 }
@@ -220,7 +337,51 @@ bool StarPatch::set_centre(const Eigen::Vector3d& s)
 {
     if (!sees_all(s)) return false;
     m_s = s;
+    m_sq = to_q(s);
+    m_centre_double = true;
     return true;
+}
+
+bool StarPatch::set_centre(const QPoint& s)
+{
+    if (!sees_all(s)) return false;
+    m_sq = s;
+    m_s = to_d(s);
+    m_centre_double = to_q(m_s) == s;
+    return true;
+}
+
+double StarPatch::conditioning() const
+{
+    const auto rel = [](const Eigen::Vector3d& a,
+                        const Eigen::Vector3d& b,
+                        const Eigen::Vector3d& c,
+                        const Eigen::Vector3d& d) {
+        const double v = (b - a).dot((c - a).cross(d - a));
+        double l = 0;
+        const std::array<const Eigen::Vector3d*, 4> p = {{&a, &b, &c, &d}};
+        for (int i = 0; i < 4; ++i) {
+            for (int j = i + 1; j < 4; ++j) l = std::max(l, (*p[i] - *p[j]).norm());
+        }
+        return l > 0 ? v / (l * l * l) : 0.;
+    };
+    double worst = kInf;
+    int sign = 0;
+    for (const Tet& t : m_T) {
+        const double r = rel(m_P[t[0]], m_P[t[1]], m_P[t[2]], m_P[t[3]]);
+        if (!(r != 0) || !std::isfinite(r)) return 0;
+        const int s = r > 0 ? 1 : -1;
+        if (sign != 0 && s != sign) return 0;
+        sign = s;
+        worst = std::min(worst, std::abs(r));
+    }
+    for (const Tri& g : m_Fo) {
+        // the centre is inside: below each outward face
+        const double r = -rel(m_P[g[0]], m_P[g[1]], m_P[g[2]], m_s);
+        if (!(r > 0) || !std::isfinite(r)) return 0;
+        worst = std::min(worst, r);
+    }
+    return worst;
 }
 
 double StarPatch::margin() const
@@ -232,7 +393,85 @@ double StarPatch::margin() const
     return m / m_scale;
 }
 
-StarPatch::Exit StarPatch::exit(const Eigen::Vector3d& x) const
+StarPatch::ExactExit StarPatch::exit(const QPoint& x) const
+{
+    const QPoint& s = m_sq;
+    std::vector<size_t> order;
+    order.push_back(exit(to_d(x)).face);
+    for (size_t k = 0; k < m_Fo.size(); ++k) {
+        if (k != order[0]) order.push_back(k);
+    }
+    for (const size_t k : order) {
+        const Tri& g = m_Fo[k];
+        const QPoint A = exact(g[0]), B = exact(g[1]), C = exact(g[2]);
+        const Q V = qdet(A, B, C, s); // negative: the centre sees the face from inside
+        if (V.get_sign() == 0) continue;
+        const std::array<Q, 3> l = {{qdet(x, B, C, s) / V, qdet(A, x, C, s) / V, qdet(A, B, x, s) / V}};
+        if (l[0].get_sign() < 0 || l[1].get_sign() < 0 || l[2].get_sign() < 0) continue;
+        ExactExit out;
+        out.face = k;
+        out.t = l[0] + l[1] + l[2];
+        const Tri& f = m_F[k];
+        for (int i = 0; i < 3; ++i) {
+            const int at = int(std::find(f.begin(), f.end(), g[i]) - f.begin());
+            out.w[at] = out.t.get_sign() == 0 ? Q(1. / 3) : l[i] / out.t;
+        }
+        if (out.t.get_sign() == 0) out.w[2] = Q(1.) - out.w[0] - out.w[1];
+        return out;
+    }
+    throw std::runtime_error("exit: a point out of the patch");
+}
+
+std::optional<StarPatch::Located> StarPatch::locate(const QPoint& y, std::optional<size_t> hint) const
+{
+    const auto l = locate_exact(y, hint);
+    if (!l) return std::nullopt;
+    Located out{l->first, Eigen::Vector4d::Zero()};
+    for (int c = 0; c < 4; ++c) out.b[c] = l->second[c].to_double();
+    return out;
+}
+
+std::optional<std::pair<size_t, std::array<Q, 4>>>
+StarPatch::locate_exact(const QPoint& y, std::optional<size_t> hint) const
+{
+    using Out = std::pair<size_t, std::array<Q, 4>>;
+    const Eigen::Vector3d yd = to_d(y);
+    // how far yd is from y, per coordinate (rounding to nearest, rounded up)
+    const double ey = std::ldexp(yd.cwiseAbs().maxCoeff(), -52) + 1e-300;
+    const auto try_tet = [&](const size_t k) -> std::optional<Out> {
+        const Tet& t = m_T[k];
+        Eigen::Vector3d lo = m_P[t[0]], hi = lo;
+        double ev = 0;
+        for (int c = 0; c < 4; ++c) {
+            lo = lo.cwiseMin(m_P[t[c]]);
+            hi = hi.cwiseMax(m_P[t[c]]);
+            if (!m_off.empty()) ev = std::max(ev, m_off[t[c]]);
+        }
+        // the exact tet's box is within ev of the doubles', y within ey of yd
+        const double m = ey + ev;
+        if (((yd.array() < lo.array() - m) || (yd.array() > hi.array() + m)).any()) return std::nullopt;
+        if (ev == 0) {
+            Eigen::Vector4d fb;
+            if (filtered_barycentric(m_P, t, yd, ey, fb) < 0) return std::nullopt;
+        }
+        const auto l = q_barycentric(y, exact(t[0]), exact(t[1]), exact(t[2]), exact(t[3]));
+        if (!l) return std::nullopt;
+        for (const Q& c : *l) {
+            if (c.get_sign() < 0) return std::nullopt;
+        }
+        return Out{k, *l};
+    };
+    if (hint && *hint < m_T.size()) {
+        if (auto l = try_tet(*hint)) return l;
+    }
+    for (size_t k = 0; k < m_T.size(); ++k) {
+        if (hint && k == *hint) continue;
+        if (auto l = try_tet(k)) return l;
+    }
+    return std::nullopt;
+}
+
+StarPatch::Exit StarPatch::exit(const Eigen::Vector3d& x, double* raw_min) const
 {
     const Eigen::Vector3d d = x - m_s;
     Exit best{0, Eigen::Vector3d::Constant(1. / 3), 0};
@@ -259,12 +498,17 @@ StarPatch::Exit StarPatch::exit(const Eigen::Vector3d& x) const
         ws /= ws.sum();
         best = {k, ws, lam > 0 ? 1 / lam : 0};
     }
+    if (raw_min) *raw_min = best_min;
     return best;
 }
 
-StarPatch::Located StarPatch::locate(const Eigen::Vector3d& y) const
+StarPatch::Located StarPatch::locate(const Eigen::Vector3d& y, bool* exact) const
 {
-    if (const auto l = locate_in(m_T, m_P, y, [](size_t) { return true; })) return {l->tet, l->b};
+    if (exact) *exact = false;
+    if (const auto l = locate_in(m_T, m_P, y, [](size_t) { return true; })) {
+        if (exact) *exact = l->min_coordinate == 0;
+        return {l->tet, l->b};
+    }
     // further out than a rounding: the tet whose smallest coordinate is largest, exactly
     Located best{0, Eigen::Vector4d::Constant(0.25)};
     double best_min = -kInf;
@@ -441,6 +685,95 @@ std::optional<Eigen::Vector3d> centre_of(const StarPatch& S, bool* thin)
         if (S.sees_all(S.positions()[*a])) return S.positions()[*a];
     }
     return std::nullopt;
+}
+
+bool place_centre(StarPatch& S, bool* thin)
+{
+    if (const auto s = centre_of(S, thin)) {
+        if (S.set_centre(*s)) return true;
+    }
+    if (thin) *thin = true;
+    // the interior apex, exactly: every tet of a star positive exactly makes it see every face
+    if (const auto a = S.interior_apex()) {
+        if (S.set_centre(S.exact(*a))) return true;
+    }
+    // off a boundary apex c along a direction every face at c faces away from, in exact
+    // arithmetic, as close to c as it takes
+    const auto c = S.boundary_apex();
+    if (!c) return false;
+    std::vector<Eigen::Vector3d> N;
+    for (size_t k = 0; k < S.faces().size(); ++k) {
+        if (!contains(S.faces()[k], *c)) continue;
+        const double l = S.normals[k].norm();
+        if (!(l > 0) || !std::isfinite(l)) return false;
+        N.push_back(S.normals[k] / l);
+    }
+    const auto r = chebyshev(N, std::vector<double>(N.size(), 0.), Eigen::Vector3d::Zero(), 1, 1);
+    if (!r || !(r->second > 0)) return false;
+    const QPoint pc = S.exact(*c);
+    const QPoint d = to_q(r->first);
+    Q eps(S.scale());
+    const Q half(0.5);
+    for (int k = 0; k <= 200; ++k, eps = eps * half) {
+        QPoint s;
+        for (int i = 0; i < 3; ++i) s[i] = pc[i] + eps * d[i];
+        if (S.set_centre(s)) return true;
+    }
+    return false;
+}
+
+bool common_centre(StarPatch& a, StarPatch& b, const std::vector<Vid>& vertices)
+{
+    const auto both = [&](const QPoint& s) {
+        if (!a.sees_all(s) || !b.sees_all(s)) return false;
+        a.set_centre(s);
+        b.set_centre(s);
+        return true;
+    };
+    if (const auto s = kernel({&a, &b})) {
+        if (both(to_q(*s))) return true;
+    }
+    if (both(a.exact_centre()) || both(b.exact_centre())) return true;
+    // a vertex of both patches: the apex of either
+    std::vector<Vid> cand;
+    for (const Vid v : vertices) {
+        if (std::find(cand.begin(), cand.end(), v) == cand.end()) cand.push_back(v);
+    }
+    for (const StarPatch* S : {&a, &b}) {
+        for (const auto v : {S->interior_apex(), S->boundary_apex()}) {
+            if (v && std::find(cand.begin(), cand.end(), *v) == cand.end()) cand.push_back(*v);
+        }
+    }
+    const std::set<Vid> va = vertices_of(a.tets()), vb = vertices_of(b.tets());
+    for (const Vid v : cand) {
+        if (!va.count(v) || !vb.count(v)) continue;
+        const QPoint pv = a.exact(v);
+        if (!(pv == b.exact(v))) continue;
+        if (both(pv)) return true;
+        std::vector<Eigen::Vector3d> N;
+        bool ok = true;
+        for (const StarPatch* S : {&a, &b}) {
+            for (size_t k = 0; k < S->faces().size(); ++k) {
+                if (!contains(S->faces()[k], v)) continue;
+                const double l = S->normals[k].norm();
+                if (!(l > 0) || !std::isfinite(l)) ok = false;
+                if (ok) N.push_back(S->normals[k] / l);
+            }
+        }
+        if (!ok || N.empty()) continue;
+        const auto r =
+            chebyshev(N, std::vector<double>(N.size(), 0.), Eigen::Vector3d::Zero(), 1, 1);
+        if (!r || !(r->second > 0)) continue;
+        const QPoint d = to_q(r->first);
+        Q eps(std::max(a.scale(), b.scale()));
+        const Q half(0.5);
+        for (int k = 0; k <= 200; ++k, eps = eps * half) {
+            QPoint s;
+            for (int i = 0; i < 3; ++i) s[i] = pv[i] + eps * d[i];
+            if (both(s)) return true;
+        }
+    }
+    return false;
 }
 
 namespace {

@@ -44,12 +44,23 @@ void log_stats(const VolumeMap& map)
     const auto& s = map.stats();
     logger().info(
         "operation maps built: {}, failed: {}; patch pairs on their real geometry: {}, on a "
-        "fallback embedding: {}; decompositions: {}",
+        "fallback embedding: {}; evaluated exactly: {}; real with two centres: {}; "
+        "decompositions: {}",
         s.built,
         s.failed,
         s.real_pairs,
         s.fallback_pairs,
+        s.exact_pairs,
+        s.two_centres,
         s.decompositions);
+    if (s.tailed + s.uncertified > 0) {
+        logger().info(
+            "points stored with further terms to map back to where they came from: {} (at most "
+            "{} terms); not certified with the most terms: {}",
+            s.tailed,
+            s.most_terms,
+            s.uncertified);
+    }
     if (s.atlas_pairs + s.atlas_refused > 0) {
         logger().info(
             "collapse sides mapped by the exact atlas: {}; tried and refused: {}; tracked "
@@ -275,10 +286,15 @@ nlohmann::json volume_info(
         percentile(disp, 99),
         percentile(disp, 100));
     if (loc) logger().info("regions kept: {} of {} ({} located in the output)", kept, n, located);
+    const size_t off = std::count_if(trip.begin(), trip.end(), [](double x) {
+        return x > 0x1p-50;
+    });
     logger().info(
-        "round trip / bbox diagonal: p99 {:.2g} max {:.2g}",
+        "round trip / bbox diagonal: p99 {:.2g} max {:.2g}; {} of {} off by more than 2^-50",
         percentile(trip, 99),
-        percentile(trip, 100));
+        percentile(trip, 100),
+        off,
+        trip.size());
     report["stats"] = stats_report(map.stats());
     report["samples"] = n;
     report["moved"] = moved;

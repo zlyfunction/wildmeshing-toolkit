@@ -780,15 +780,63 @@ the one it ends at.
     one pair over the whole operation keeps the volume a bijection, and the surface is not kept
     there (`surface_not_kept`); a point may then change region, and is in its new one from then
     on.
+  - **Exact where doubles cannot tell.** A patch is embedded on its real geometry at the
+    history's exact positions (`StarPatch::make` with them): its tets' orientation and the
+    faces its centre sees are decided there, and its centre may be a point no double is (the
+    interior apex, or a point off a boundary apex at 2^-200 of the patch; `place_centre`).
+    A real patch whose kernel is too thin for the LP is kept, not replaced by a fallback. Two
+    real patches take one centre where one sees both (`common_centre`: the LP's, either's, or
+    a vertex of the operation -- the survivor of a collapse sees every face of both stars), so
+    the map is the identity on the cones over the faces they share and keeps volume there,
+    however thin a tet. A pair is evaluated in doubles only where both patches are at doubles,
+    their centres are doubles and every tet and cone is at least 2^-20 thick
+    (`StarPatch::conditioning`), and the doubles place the point (an exit on a face, a tet that
+    holds it); else exactly -- the point at its patch's exact positions, its exit, the crossing
+    and the tet it lands in, rounded once (`RadialPair::doubles`, `VolumeMapStats::exact_pairs`).
+    A decomposition's virtual vertices and a swap's split point are at their exact midpoints.
+    Points go from one operation to the next exactly: placed at the exact positions by their
+    coordinates, and located exactly in the next -- in doubles first, where a bound on their
+    rounding shows which tet holds the point and its coordinates to 2^-51, else in rationals.
+  - **Points stored to their source** (`VolumeMapOptions::certify`, on; `source_accuracy`,
+    2^-50 of the diagonal of the operations' box). Each mapped point is mapped back and must
+    return to the point it started as; one that does not is mapped again with exact
+    coordinates through every local map -- the radial maps, splits, the atlas, the surface
+    map's cells and a decomposition's face renamings in rationals -- rounded to K doubles
+    between maps (never in space: the coordinates in the tet, so the point stays in it and in
+    its region), and stored with K - 1 further terms (`VolumePoint::tail`), K raised until it
+    returns, at most 9. A point given with terms is mapped at that precision, so it comes back
+    the same way. A point carried so that is in a tet of another region of an operation (across
+    a face between regions) is in the tet of its own it is out of by no more than its
+    representation can be off -- its last placement's rounding, its last term's, or half a unit
+    in the last place of its doubles -- and nowhere else: out of all of an operation's tets, it
+    is out of the operation; never by a fixed tolerance. A point given as doubles that no tet at
+    the exact positions holds is located among the tets at the doubles (a point of the mesh as
+    its file has it) and taken at the same coordinates in the exact tet.
+    On the coarse tetwild run 62 of 3,000 points get one term, and every point comes back to
+    1e-15; on simwild's two spheres 231 of 2,000.
+  - **The exact collapse atlas** (`VolumeMapOptions::collapse_atlas`: `never`, the default;
+    `fallback`, where the radial map on a side's real geometry cannot; `first`).
+    `volume_atlas.{hpp,cpp}`: the paper's construction for a collapse -- a common domain from
+    a planar layout lifted to 3D -- made exact (Tutte and the lift in rationals, every
+    optimization step certified), with the flattened face laid out as the surface map's cell
+    lays out the umbrella, so the tracked faces map as the surface map maps them. Its energy is
+    AMIPS plus a volume term, r + 1/r - 2 for r a tet's share of the domain's volume over its
+    share of the patch's (`Options::volume_weight`), on rest shapes from the exact positions'
+    differences, so a sliver gets a thin piece of the domain. On six tetwild histories,
+    `fallback` lowers conformal p99 a little on two (1.73 to 1.26, 2.28 to 1.49) and leaves the
+    others; `first` maps more distortedly than the real-geometry radial maps (p99 4.5 to 115
+    against 1.1 to 25), so neither is the default.
   - **Lazily, and kept.** An operation's map is built when points first go through it, and
     kept for later calls up to `VolumeMapOptions::cache_bytes` (256 MB; 0 keeps none). The
     points are found in an operation's tets through a grid over the operations' boxes. On
     tetwild's 1047980 (about 12,000 operations), 20,000 points take 3.0 s in one call, 4.0 s in
     20 calls of 1,000, and 0.55 s in 200 calls of one.
   - **Stats** (`VolumeMapStats`, `stats_report()`): maps built and failed, with the reasons,
-    pairs on real geometry and on fallbacks, decompositions, `surface_not_kept`,
-    `inverted_ops` (see below), points that changed region or went through a failed map, and
-    the maps kept.
+    pairs on real geometry and on fallbacks, those evaluated exactly (`exact_pairs`) and real
+    ones with two centres (`two_centres`), decompositions, `surface_not_kept`, `inverted_ops`
+    (see below), points that changed region or went through a failed map, points stored with
+    further terms (`tailed`, `most_terms`) and those that still did not return (`uncertified`),
+    and the maps kept.
   - **Threads.** The const queries may run on several threads at once: the operations built
     and kept, and the stats, are kept under a mutex, and the maps built outside it.
   - **No point.** A position that is not a number is passed by, as it is.
@@ -807,7 +855,9 @@ the one it ends at.
   ```
 
   A tet point is a row of the mesh's tets, as `io::read_mesh` (`wm.read_mesh`) and the memory
-  route give them, and barycentric coordinates in its corners' order. A point keeps its region:
+  route give them, and barycentric coordinates in its corners' order, with further terms
+  (`TetPoint::tail`) where the mapped point has them: its coordinates then exactly, in the tet
+  of its region that holds it exactly, and a tet point given with terms starts there. A point keeps its region:
   where it lands on a face between two, it is named by a tet of its own. Copies and moves share
   the map and the meshes.
 - **Python** (`wm.VolumeTracking`):
@@ -834,20 +884,15 @@ the one it ends at.
   and the meshes are keys of the call's). Without `tet_mesh` it builds every operation's map.
   `map_volume` (file route only) maps a file of points, `x y z` or `tet b0 b1 b2 b3`.
 - **Known limitations.**
-  - **Round trips on coarse inputs.** The history holds positions in doubles, the exact ones
-    rounded -- tetwild's and simwild's vertices not rounded yet after the insertion. At those
-    positions some tets of an operation can be flat or turned the other way round, though they
-    are not in the exact positions; the tets there overlap, a position is in two, and a point
-    mapped there and back can come back off by up to the size of the tets around.
-    `inverted_ops` counts such operations, and `volume` warns. On an icosahedron split once
-    (42 vertices) 61 of about 2,200 operations have one, and 17 of 3,000 points come back off,
-    the worst by 1.3% of the diagonal; on a unit cube, 176 and 1.7%; on an icosphere of 162
-    vertices none, and every point comes back to 1e-16. `tetwild-volume-coarse-round-trip`
-    pins it. Mapping by exact positions would need them in the history. Rarer: a fallback
-    embedding's centre next to a boundary apex (`apex_centre`) can be within 1e-17 of the
-    patch from a face plane, and that pair's radial map then loses points too; taking another
-    embedding there made `tracking-example-simwild-volume`'s round trip worse, so it is not
-    done.
+  - **Round trips on coarse inputs** (resolved). With the positions in doubles, tetwild's and
+    simwild's tets around vertices not rounded yet were flat or turned over at the roundings
+    (`inverted_ops`); with exact positions they are not, but they can be about 1e-17 of a
+    regular tet thick, and maps that ignored volume sent ordinary pieces into them, where
+    doubles cannot hold a point: 15 of 3,000 points came back off on an icosahedron split once,
+    the worst by 1.7% of the diagonal. With the patches' real geometry kept and evaluated
+    exactly, one centre for both patches, and points stored to their source (above), every
+    point comes back to 1e-15 (`tetwild-volume-coarse-round-trip`, and simwild's
+    `tracking-example-simwild-volume`, 2e-14 for tet points).
   - **Operations with no map.** Over 200 runs of `volume-ops`'s random operations (25,000 to
     31,000 operations in all), 6 to 14 operations have no map, in 1.5 to 3.5% of the runs,
     with the envelope at one cube or two, the sheet's boundary held or not: a 4-4 surface swap no split and collapse makes (about

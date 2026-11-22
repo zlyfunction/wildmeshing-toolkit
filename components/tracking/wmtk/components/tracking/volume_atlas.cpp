@@ -528,7 +528,9 @@ bool certify(const Shape& s, const std::vector<QVec>& U)
 struct Element
 {
     Tet t;
-    Eigen::Matrix3d rest_inv;
+    Eigen::Matrix3d rest; // the rest edges (rounded from the exact differences)
+    Eigen::Matrix3d rest_inv; // their inverse, exactly, rounded
+    double rest_det; // det(rest), exactly, rounded
     double w;
 };
 
@@ -552,6 +554,38 @@ double amips(const Eigen::Matrix3d& Du, const Eigen::Matrix3d& rest_inv, Eigen::
         *dDu = dJ * rest_inv.transpose();
     }
     return tr / d23;
+}
+
+/// AMIPS + lambda (r + 1/r - 2), r = det J / rho, of a tet whose rest shape is e's, and its
+/// gradient in the parameter edge matrix; det J and J^-1 from the rest shape's exact
+/// determinant and edges, so a sliver's are right.
+double tet_energy(
+    const Eigen::Matrix3d& Du,
+    const Element& e,
+    const double rho,
+    const double lambda,
+    Eigen::Matrix3d* dDu,
+    double* r_out = nullptr)
+{
+    const double du = Du.determinant();
+    if (!(du > 0)) return kInf;
+    const Eigen::Matrix3d J = Du * e.rest_inv;
+    const double d = du / e.rest_det;
+    const double tr = J.squaredNorm();
+    const double d23 = std::cbrt(d * d);
+    const double r = d / rho;
+    if (r_out) *r_out = r;
+    double E = tr / d23;
+    if (lambda > 0) E += lambda * (r + 1 / r - 2);
+    if (dDu) {
+        // J^-T = (rest Du^-1)^T; d det(Du) / d Du = det(Du) Du^-T
+        const Eigen::Matrix3d Dui = Du.inverse();
+        const Eigen::Matrix3d JiT = (e.rest * Dui).transpose();
+        const Eigen::Matrix3d dJ = (2. / d23) * J - (2. / 3.) * (tr / d23) * JiT;
+        *dDu = dJ * e.rest_inv.transpose();
+        if (lambda > 0) *dDu += lambda * (r - 1 / r) * Dui.transpose();
+    }
+    return std::isfinite(E) ? E : kInf;
 }
 
 double conformal(const Eigen::Matrix3d& J)
@@ -961,32 +995,65 @@ CollapseAtlas CollapseAtlas::build(const CollapseInput& in, const Options& opt)
     }
     if (!R.init_certified) return fail("convex embedding not certified");
 
-    // AMIPS of both patches against their physical tets
+    // The energy of both patches against their physical tets, each rest shape from the exact
+    // positions' differences: a sliver positive only exactly has its own, as thin as it is.
     std::vector<Element> elems;
     double total = 0;
     for (const Tets* T : {static_cast<const Tets*>(&Tb), &Ta}) {
         for (const Tet& t : *T) {
-            // a tet too flat for its inverse in doubles has no AMIPS; its orientation is still
-            // certified exactly with the others
-            const Eigen::Matrix3d D = edges(X, t);
-            const double v = D.determinant() / 6;
-            const Eigen::Matrix3d inv = D.inverse();
-            if (!(v > 0) || !inv.allFinite()) continue;
-            elems.push_back({t, inv, v});
-            total += v;
+            std::array<QVec, 3> E;
+            for (int k = 0; k < 3; ++k) {
+                for (int d = 0; d < 3; ++d) E[k][d] = Xq[t[k + 1]][d] - Xq[t[0]][d];
+            }
+            const auto cross = [](const QVec& a, const QVec& b) {
+                return QVec{{a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2],
+                             a[0] * b[1] - a[1] * b[0]}};
+            };
+            const QVec c23 = cross(E[1], E[2]), c31 = cross(E[2], E[0]), c12 = cross(E[0], E[1]);
+            const Q det = E[0][0] * c23[0] + E[0][1] * c23[1] + E[0][2] * c23[2];
+            if (det.get_sign() <= 0) {
+                ++R.unweighted_tets;
+                continue;
+            }
+            Element el;
+            el.t = t;
+            for (int k = 0; k < 3; ++k) {
+                for (int d = 0; d < 3; ++d) el.rest(d, k) = E[k][d].to_double();
+            }
+            // the inverse's rows are the columns' cross products over the determinant
+            const std::array<const QVec*, 3> rows = {{&c23, &c31, &c12}};
+            for (int k = 0; k < 3; ++k) {
+                for (int d = 0; d < 3; ++d) el.rest_inv(k, d) = ((*rows[k])[d] / det).to_double();
+            }
+            el.rest_det = det.to_double();
+            el.w = el.rest_det / 6;
+            elems.push_back(el);
+            total += el.w;
         }
     }
     for (auto& e : elems) e.w /= total;
-    auto stats = [&](const Positions& P, double& mean, double& worst) {
+    // the domain's volume over the patches', both patches together (the same boundary)
+    const auto rho_of = [&](const Positions& P) {
+        double up = 0;
+        for (const auto& e : elems) up += edges(P, e.t).determinant() / 6;
+        return up / total;
+    };
+    const double rho = rho_of(U);
+    const double lambda = opt.volume_weight;
+    auto stats = [&](const Positions& P, double& mean, double& worst, double& vol) {
         mean = 0;
         worst = 0;
+        vol = 0;
         for (const auto& e : elems) {
             const Eigen::Matrix3d Du = edges(P, e.t);
+            double r = 0;
+            tet_energy(Du, e, rho, 0, nullptr, &r);
             mean += e.w * amips(Du, e.rest_inv, nullptr);
             worst = std::max(worst, conformal(Du * e.rest_inv));
+            vol = std::max(vol, r > 0 ? std::max(r, 1 / r) : kInf);
         }
     };
-    stats(U, R.amips_init, R.conformal_init);
+    stats(U, R.amips_init, R.conformal_init, R.volume_init);
     R.seconds_init = std::chrono::duration<double>(clock::now() - t_start).count();
 
     // the optimization, in doubles, each step certified exactly
@@ -1025,7 +1092,7 @@ CollapseAtlas CollapseAtlas::build(const CollapseInput& in, const Options& opt)
             double E = 0;
             for (const auto& e : elems) {
                 Eigen::Matrix3d dD;
-                const double a = amips(edges(P, e.t), e.rest_inv, g ? &dD : nullptr);
+                const double a = tet_energy(edges(P, e.t), e, rho, lambda, g ? &dD : nullptr);
                 if (!std::isfinite(a)) return kInf;
                 E += e.w * a;
                 if (g) {
@@ -1057,7 +1124,7 @@ CollapseAtlas CollapseAtlas::build(const CollapseInput& in, const Options& opt)
             }
         }
     }
-    stats(U, R.amips_final, R.conformal_final);
+    stats(U, R.amips_final, R.conformal_final, R.volume_final);
     {
         Shape s = shape;
         s.free_outline = false;

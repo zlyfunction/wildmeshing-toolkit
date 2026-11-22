@@ -59,6 +59,11 @@ struct Options
     /// Minimize the AMIPS energy of both patches (L-BFGS, every step certified exactly).
     bool optimize = true;
     int iterations = 300;
+    /// The weight of the volume term in the energy: per tet AMIPS + volume_weight (r + 1/r - 2),
+    /// r the tet's share of the domain's volume over its share of the patch's (det J over the
+    /// domain's total over the patch's), so a thin tet gets a thin piece of the domain. 0: AMIPS
+    /// alone, the paper's, which is scale-invariant and leaves a sliver an ordinary piece.
+    double volume_weight = 1;
     /// The paper's constraint during the optimization: only i kept on the plane, the other
     /// corners of f_k free. The result is not certified; Report::outline_flatness says how far
     /// f_k bends.
@@ -107,6 +112,11 @@ struct Report
     /// sigma_max / sigma_min of a tet, at the convex embedding and at the final one.
     double amips_init = 0, amips_final = 0;
     double conformal_init = 0, conformal_final = 0;
+    /// The largest max(r, 1/r) of a tet (r as for Options::volume_weight), at the convex
+    /// embedding and at the final one: 1 where every tet keeps its share of volume.
+    double volume_init = 0, volume_final = 0;
+    /// Tets left out of the energy: none, as every rest shape is computed exactly.
+    size_t unweighted_tets = 0;
     /// With free_outline: the largest |z| of a corner of f_k over the size of the domain.
     double outline_flatness = 0;
     /// Bits of the largest numerator or denominator of the exact embedding.

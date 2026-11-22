@@ -10,6 +10,7 @@
 #include <Eigen/Dense>
 
 #include <algorithm>
+#include <cstring>
 #include <functional>
 #include <iterator>
 #include <list>
@@ -38,9 +39,37 @@ constexpr uint64_t kNone = history::kNoVertex;
 /// A point on a face: the face (sorted corners) and barycentric coordinates in that order.
 using FacePoint = std::pair<Tri, Eigen::Vector3d>;
 /// A map of face points, one way or the other (`forward`).
-using CapFn = std::function<FacePoint(const Tri&, const Eigen::Vector3d&, bool forward)>;
+/// A point on a face exactly: the face and barycentric coordinates in that order.
+using QW = std::array<wmtk::Rational, 3>;
+using QFacePoint = std::pair<Tri, QW>;
+/// A map of face points, in doubles and, where it has one (`q`), exactly: the cap map a pair
+/// takes points across its non-fixed faces by.
+struct CapFn
+{
+    std::function<FacePoint(const Tri&, const Eigen::Vector3d&, bool forward)> d;
+    std::function<QFacePoint(const Tri&, const QW&, bool forward)> q;
+    CapFn() = default;
+    template <
+        typename F,
+        typename = std::enable_if_t<!std::is_same_v<std::decay_t<F>, CapFn>>>
+    CapFn(F f)
+        : d(std::move(f))
+    {}
+    FacePoint operator()(const Tri& f, const Eigen::Vector3d& w, const bool forward) const
+    {
+        return d(f, w, forward);
+    }
+};
 /// A translation of face points between two namings of the same faces.
-using Rename = std::function<FacePoint(const Tri&, const Eigen::Vector3d&)>;
+struct Rename
+{
+    std::function<FacePoint(const Tri&, const Eigen::Vector3d&)> d;
+    std::function<QFacePoint(const Tri&, const QW&)> q;
+    Rename() = default;
+    Rename(std::nullptr_t) {}
+    explicit operator bool() const { return bool(d); }
+    FacePoint operator()(const Tri& f, const Eigen::Vector3d& w) const { return d(f, w); }
+};
 
 int index_in(const Tri& t, const Vid v)
 {
@@ -88,6 +117,71 @@ Tets merged(const Tets& a, const Tets& b)
 using history::ExactPoint;
 using Rat = wmtk::Rational;
 
+/// Barycentric coordinates exactly (summing to one).
+using QBary = std::array<Rat, 4>;
+
+/// x rounded to `terms` doubles (a nonoverlapping expansion: the rounding, then the rounding of
+/// what is left, ...), as a rational: bounded in size, so a point carried through many
+/// operations at that precision does not grow.
+Rat round_terms(const Rat& x, const size_t terms)
+{
+    Rat sum(0.), r = x;
+    for (size_t k = 0; k < terms; ++k) {
+        if (r.get_sign() == 0) break;
+        const Rat t(r.to_double());
+        sum = sum + t;
+        r = r - t;
+    }
+    return sum;
+}
+
+ExactPoint round_terms(const ExactPoint& x, const size_t terms)
+{
+    return {{round_terms(x[0], terms), round_terms(x[1], terms), round_terms(x[2], terms)}};
+}
+
+/// b with each coordinate rounded to `terms` doubles, scaled exactly to sum to one.
+/// b (made non-negative and to sum to one) with every coordinate but the largest rounded to
+/// `terms` doubles and the largest one minus the others: the four sum to one exactly and are
+/// dyadic -- no odd denominators to grow through the operations. The largest is at least 1/4,
+/// the others at most 3/4 together, so it stays above 1/8; each moves by at most 3 2^-53terms.
+void round_bary(QBary& b, const size_t terms)
+{
+    Rat sum(0.);
+    for (auto& c : b) {
+        if (c.get_sign() < 0) c = Rat(0.);
+        sum = sum + c;
+    }
+    if (!(sum == Rat(1.))) {
+        for (auto& c : b) c = c / sum;
+    }
+    int m = 0;
+    for (int c = 1; c < 4; ++c) {
+        if (b[c] > b[m]) m = c;
+    }
+    Rat rest(0.);
+    for (int c = 0; c < 4; ++c) {
+        if (c == m) continue;
+        b[c] = round_terms(b[c], terms);
+        if (b[c].get_sign() < 0) b[c] = Rat(0.);
+        rest = rest + b[c];
+    }
+    b[m] = Rat(1.) - rest;
+}
+
+Eigen::Vector4d bary_d(const QBary& b)
+{
+    return Eigen::Vector4d(b[0].to_double(), b[1].to_double(), b[2].to_double(), b[3].to_double());
+}
+
+QBary bary_q(const Eigen::Vector4d& b)
+{
+    QBary q = {{Rat(std::max(b[0], 0.)), Rat(std::max(b[1], 0.)), Rat(std::max(b[2], 0.)), Rat(std::max(b[3], 0.))}};
+    Rat sum = q[0] + q[1] + q[2] + q[3];
+    for (auto& c : q) c = c / sum;
+    return q;
+}
+
 Rat exact_det(const ExactPoint& a, const ExactPoint& b, const ExactPoint& c, const ExactPoint& d)
 {
     const Rat x1 = b[0] - a[0], y1 = b[1] - a[1], z1 = b[2] - a[2];
@@ -116,7 +210,46 @@ struct EditGeometry
         if (exact) {
             Xq[0] = e.exact_positions();
             Xq[1] = e.exact_positions_after();
+        } else {
+            Xq[0] = to_q(X[0]);
+            Xq[1] = to_q(X[1]);
         }
+        for (int s = 0; s < 2; ++s) {
+            at_double[s].assign(X[s].size(), 1);
+            off_double[s].assign(X[s].size(), 0.);
+            if (!exact) continue;
+            for (size_t v = 0; v < X[s].size(); ++v) {
+                at_double[s][v] = X[s][v].allFinite() && Xq[s][v] == to_q(X[s][v]);
+                if (!at_double[s][v]) {
+                    double d = 0;
+                    for (int c = 0; c < 3; ++c) {
+                        const Rat e = Xq[s][v][c] - Rat(X[s][v][c]);
+                        const double ed = std::abs(e.to_double());
+                        d = std::max(d, ed + std::ldexp(ed, -50) + 1e-300); // rounded up
+                    }
+                    off_double[s][v] = X[s][v].allFinite() ? d : std::numeric_limits<double>::infinity();
+                }
+            }
+        }
+    }
+    /// Whether a vertex's exact position is its double, and how far it is from it at most (0
+    /// at its double), in each coordinate.
+    std::vector<char> at_double[2];
+    std::vector<double> off_double[2];
+
+    /// p's coordinates in a tet whose corners are at their doubles, in doubles, where they are
+    /// provably within 2^-51 of the exact ones for the point p is the rounding of (by at most
+    /// `delta` in each coordinate): `in` 1 if provably in the closed tet (and `b` then those
+    /// coordinates), -1 if provably out of it, 0 if the doubles cannot tell or are not that
+    /// close (then exact arithmetic decides).
+    static int filtered(
+        const Positions& P,
+        const Tet& t,
+        const Eigen::Vector3d& p,
+        const double delta,
+        Eigen::Vector4d& b)
+    {
+        return filtered_barycentric(P, t, p, delta, b);
     }
     /// The tet of T (side 0: before, 1: after) holding p, as locate_in() gives it; `pq`, if
     /// given, is p exactly (a point an operation before placed exactly, p its rounding).
@@ -128,7 +261,6 @@ struct EditGeometry
         const Accept& accept,
         const ExactPoint* given = nullptr) const
     {
-        if (!exact) return locate_in(T, X[side], p, accept);
         if (!p.allFinite()) return std::nullopt;
         const Positions& P = X[side];
         const std::vector<ExactPoint>& Q = Xq[side];
@@ -145,6 +277,19 @@ struct EditGeometry
             const double m = 1e-12 * ((hi - lo).maxCoeff() + hi.cwiseAbs().maxCoeff() +
                                       lo.cwiseAbs().maxCoeff());
             if (((p.array() < lo.array() - m) || (p.array() > hi.array() + m)).any()) continue;
+            if (at_double[side][t[0]] && at_double[side][t[1]] && at_double[side][t[2]] &&
+                at_double[side][t[3]]) {
+                // doubles first, where they can tell; p is pq's rounding (or pq itself)
+                const double delta =
+                    given ? std::ldexp(p.cwiseAbs().maxCoeff(), -52) + 1e-300 : 0.;
+                Eigen::Vector4d fb;
+                const int in = filtered(P, t, p, delta, fb);
+                if (in < 0) continue;
+                if (in > 0) {
+                    if (!accept(k)) continue;
+                    return Location{k, fb, fb.minCoeff()};
+                }
+            }
             const Rat v = exact_det(Q[t[0]], Q[t[1]], Q[t[2]], Q[t[3]]);
             if (v.get_sign() == 0) continue;
             Location L{k, Eigen::Vector4d::Zero(), 0};
@@ -160,9 +305,146 @@ struct EditGeometry
             L.min_coordinate = L.b.minCoeff();
             return L;
         }
-        // In none exactly: a point the operations before rounded to doubles, just off the tets'
-        // faces. Where the doubles find it, as without exact positions.
+        // In none exactly. A point an operation before placed exactly is then out of these
+        // tets. One given as doubles (a caller's, which may be another call's rounding just
+        // off the tets' faces): where the doubles find it.
+        if (given) return std::nullopt;
         return locate_in(T, X[side], p, accept);
+    }
+    /// The tet of T (side) holding pq exactly, and pq's exact coordinates there; nothing if none.
+    /// With `slack` > 0, if no accepted tet holds pq exactly but one of another region does (pq
+    /// across a face between regions): the accepted tet pq is out of by at most slack (its
+    /// distance to each face plane it is out of), the least out, pq's coordinates there made
+    /// non-negative -- pq moved by at most slack, a bound on how far the point it stands for is
+    /// (the rounding of its representation), never a fixed tolerance.
+    template <typename Accept>
+    std::optional<std::pair<size_t, QBary>> locate_q(
+        const int side,
+        const Tets& T,
+        const ExactPoint& pq,
+        const Accept& accept,
+        const double slack = 0) const
+    {
+        if (auto l = locate_q_strict(side, T, pq, accept)) return l;
+        if (!(slack > 0)) return std::nullopt;
+        // Only across a face between regions: pq in a tet of the operation of another region.
+        // Out of all its tets, the point is out of the operation, in a tet next to it.
+        if (!locate_q_strict(side, T, pq, [&](size_t k) { return !accept(k); })) return std::nullopt;
+        const Positions& P = X[side];
+        const std::vector<ExactPoint>& Q = Xq[side];
+        const Eigen::Vector3d p = to_d(pq);
+        std::optional<std::pair<size_t, QBary>> best;
+        double best_out = 0;
+        for (size_t k = 0; k < T.size(); ++k) {
+            if (!accept(k)) continue;
+            const Tet& t = T[k];
+            Eigen::Vector3d lo = P[t[0]], hi = lo;
+            for (int c = 1; c < 4; ++c) {
+                lo = lo.cwiseMin(P[t[c]]);
+                hi = hi.cwiseMax(P[t[c]]);
+            }
+            const double m = 2 * slack + 1e-12 * ((hi - lo).maxCoeff() + hi.cwiseAbs().maxCoeff() +
+                                                  lo.cwiseAbs().maxCoeff());
+            if (((p.array() < lo.array() - m) || (p.array() > hi.array() + m)).any()) continue;
+            const Rat V = exact_det(Q[t[0]], Q[t[1]], Q[t[2]], Q[t[3]]);
+            if (V.get_sign() == 0) continue;
+            auto l = q_barycentric(pq, Q[t[0]], Q[t[1]], Q[t[2]], Q[t[3]]);
+            if (!l) continue;
+            // distance out of face c's plane: -l_c |V| / |n_c|, n_c the opposite face's doubled
+            // area vector
+            double out = 0;
+            bool ok = true;
+            for (int c = 0; c < 4 && ok; ++c) {
+                if ((*l)[c].get_sign() >= 0) continue;
+                const Eigen::Vector3d &u = P[t[(c + 1) % 4]], &v = P[t[(c + 2) % 4]],
+                                      &w = P[t[(c + 3) % 4]];
+                const double area2 = (v - u).cross(w - u).norm();
+                const double dist =
+                    (-(*l)[c]).to_double() * std::abs(V.to_double()) / std::max(area2, 1e-300);
+                ok = dist <= slack;
+                out = std::max(out, dist);
+            }
+            if (!ok || (best && !(out < best_out))) continue;
+            for (auto& c : *l) {
+                if (c.get_sign() < 0) c = Rat(0.);
+            }
+            const Rat sum = (*l)[0] + (*l)[1] + (*l)[2] + (*l)[3];
+            for (auto& c : *l) c = c / sum;
+            best = std::make_pair(k, std::move(*l));
+            best_out = out;
+        }
+        return best;
+    }
+    /// The tet of T (side) holding pq exactly at the doubles of the positions, and pq's exact
+    /// coordinates there; nothing if none.
+    template <typename Accept>
+    std::optional<std::pair<size_t, QBary>> locate_at_doubles(
+        const int side,
+        const Tets& T,
+        const ExactPoint& pq,
+        const Accept& accept) const
+    {
+        const Positions& P = X[side];
+        const Eigen::Vector3d p = to_d(pq);
+        for (size_t k = 0; k < T.size(); ++k) {
+            if (!accept(k)) continue;
+            const Tet& t = T[k];
+            Eigen::Vector3d lo = P[t[0]], hi = lo;
+            for (int c = 1; c < 4; ++c) {
+                lo = lo.cwiseMin(P[t[c]]);
+                hi = hi.cwiseMax(P[t[c]]);
+            }
+            if (((p.array() < lo.array()) || (p.array() > hi.array())).any()) continue;
+            const auto l = q_barycentric(pq, to_q(P[t[0]]), to_q(P[t[1]]), to_q(P[t[2]]), to_q(P[t[3]]));
+            if (!l) continue;
+            bool in = true;
+            for (const Rat& c : *l) in = in && c.get_sign() >= 0;
+            if (in) return std::make_pair(k, *l);
+        }
+        return std::nullopt;
+    }
+    template <typename Accept>
+    std::optional<std::pair<size_t, QBary>>
+    locate_q_strict(const int side, const Tets& T, const ExactPoint& pq, const Accept& accept) const
+    {
+        const Positions& P = X[side];
+        const std::vector<ExactPoint>& Q = Xq[side];
+        const Eigen::Vector3d p = to_d(pq);
+        // how far p is from pq, per coordinate (the rounding to nearest, rounded up)
+        const double ep = std::ldexp(p.cwiseAbs().maxCoeff(), -52) + 1e-300;
+        for (size_t k = 0; k < T.size(); ++k) {
+            if (!accept(k)) continue;
+            const Tet& t = T[k];
+            Eigen::Vector3d lo = P[t[0]], hi = lo;
+            double ev = 0; // how far a corner's double is from its exact position, at most
+            bool doubles = true;
+            for (int c = 0; c < 4; ++c) {
+                lo = lo.cwiseMin(P[t[c]]);
+                hi = hi.cwiseMax(P[t[c]]);
+                ev = std::max(ev, off_double[side][t[c]]);
+                doubles = doubles && at_double[side][t[c]];
+            }
+            // the exact tet's box is within ev of the doubles', pq within ep of p: a tet whose
+            // box so grown does not hold p cannot hold pq
+            const double m = ep + ev;
+            if (((p.array() < lo.array() - m) || (p.array() > hi.array() + m)).any()) continue;
+            if (doubles) {
+                // corners at their doubles: the doubles' bound tells most tets out
+                Eigen::Vector4d fb;
+                if (filtered(P, t, p, ep, fb) < 0) continue;
+            }
+            const auto l = q_barycentric(pq, Q[t[0]], Q[t[1]], Q[t[2]], Q[t[3]]);
+            if (!l) continue;
+            bool in = true;
+            for (const Rat& c : *l) in = in && c.get_sign() >= 0;
+            if (in) return std::make_pair(k, *l);
+        }
+        return std::nullopt;
+    }
+    ExactPoint place_q(const int side, const Tet& t, const QBary& b) const
+    {
+        std::array<const QPoint*, 4> c = {{&Xq[side][t[0]], &Xq[side][t[1]], &Xq[side][t[2]], &Xq[side][t[3]]}};
+        return q_combine(b, c);
     }
     /// The point of tet t (side) with coordinates b, exactly (where the positions are exact).
     ExactPoint place_exact(const int side, const Tet& t, const Eigen::Vector4d& b) const
@@ -266,6 +548,15 @@ struct VolumeMap::OpMap
         virtual bool has(const Tet& t, bool forward) const = 0;
         /// Maps a point, its tet (any vertex order) and barycentric coordinates in that order.
         virtual void map(Tet& t, Eigen::Vector4d& b, bool forward) const = 0;
+        /// The same, exactly: coordinates as rationals, the image's rounded to `terms` doubles
+        /// each (a point carried at that precision). By default through map(), in doubles.
+        virtual void map_q(Tet& t, QBary& b, const bool forward, const size_t terms) const
+        {
+            Eigen::Vector4d d = bary_d(b);
+            map(t, d, forward);
+            b = bary_q(d);
+            round_bary(b, terms);
+        }
         /// About the memory it holds, in bytes.
         virtual size_t bytes() const = 0;
         std::string kind;
@@ -294,6 +585,28 @@ struct VolumeMap::OpMap
         const bool forward,
         std::vector<const Pair*>* used = nullptr) const
     {
+        return apply_with(
+            t,
+            forward,
+            used,
+            [&](const Pair& p, Tet& tt, const bool f) { p.map(tt, b, f); });
+    }
+    /// apply(), exactly, the point carried at `terms` doubles (Pair::map_q).
+    bool apply_q(
+        Tet& t,
+        QBary& b,
+        const bool forward,
+        const size_t terms,
+        std::vector<const Pair*>* used = nullptr) const
+    {
+        return apply_with(t, forward, used, [&](const Pair& p, Tet& tt, const bool f) {
+            p.map_q(tt, b, f, terms);
+        });
+    }
+    template <typename Step>
+    bool apply_with(Tet& t, const bool forward, std::vector<const Pair*>* used, const Step& step)
+        const
+    {
         bool mapped = false;
         if (!forward) {
             for (Vid& v : t) {
@@ -301,7 +614,7 @@ struct VolumeMap::OpMap
             }
             for (auto p = pairs.rbegin(); p != pairs.rend(); ++p) {
                 if ((*p)->has(t, false)) {
-                    (*p)->map(t, b, false);
+                    step(**p, t, false);
                     mapped = true;
                     if (used) used->push_back(p->get());
                 }
@@ -310,7 +623,7 @@ struct VolumeMap::OpMap
         }
         for (const auto& p : pairs) {
             if (p->has(t, true)) {
-                p->map(t, b, true);
+                step(*p, t, true);
                 mapped = true;
                 if (used) used->push_back(p.get());
             }
@@ -337,6 +650,12 @@ struct RadialPair : Pair
     std::shared_ptr<StarPatch> Sb, Sa;
     Faces fixed;
     CapFn cap;
+    /// Whether doubles may evaluate it: both patches at doubles, their centres doubles, and
+    /// their tets and cones well shaped (conditioning() at least 2^-20). Else, and wherever
+    /// the doubles cannot place a point (an exit off every face, a point in no tet but within
+    /// a rounding), it is evaluated exactly: the point at its patch's exact positions, its
+    /// exit, the crossing and the tet it lands in exactly, its coordinates rounded once.
+    bool doubles = true;
 
     bool has(const Tet& t, const bool forward) const override
     {
@@ -347,21 +666,111 @@ struct RadialPair : Pair
         const StarPatch& S1 = forward ? *Sb : *Sa;
         const StarPatch& S2 = forward ? *Sa : *Sb;
         const Tet& tt = S1.tets()[*S1.index_of(t)];
-        Eigen::Vector3d X = Eigen::Vector3d::Zero();
-        for (int k = 0; k < 4; ++k) X += b[index_in(t, tt[k])] * S1.positions()[tt[k]];
-        const StarPatch::Exit ex = S1.exit(X);
-        const Tri& f = S1.faces()[ex.face];
-        Eigen::Vector3d q = Eigen::Vector3d::Zero();
-        if (fixed.count(f)) {
-            for (int k = 0; k < 3; ++k) q += ex.w[k] * S2.positions()[f[k]];
-        } else {
-            const auto [g, w] = cap(f, ex.w, forward);
-            for (int k = 0; k < 3; ++k) q += w[k] * S2.positions()[g[k]];
+        if (doubles) {
+            Eigen::Vector3d X = Eigen::Vector3d::Zero();
+            for (int k = 0; k < 4; ++k) X += b[index_in(t, tt[k])] * S1.positions()[tt[k]];
+            double exit_min = 0;
+            const StarPatch::Exit ex = S1.exit(X, &exit_min);
+            if (exit_min >= 0) {
+                const Tri& f = S1.faces()[ex.face];
+                Eigen::Vector3d q = Eigen::Vector3d::Zero();
+                if (fixed.count(f)) {
+                    for (int k = 0; k < 3; ++k) q += ex.w[k] * S2.positions()[f[k]];
+                } else {
+                    const auto [g, w] = cap(f, ex.w, forward);
+                    for (int k = 0; k < 3; ++k) q += w[k] * S2.positions()[g[k]];
+                }
+                const Eigen::Vector3d Y = S2.centre() + ex.t * (q - S2.centre());
+                bool held = false;
+                const StarPatch::Located loc = S2.locate(Y, &held);
+                if (held) {
+                    t = S2.tets()[loc.tet];
+                    b = loc.b;
+                    return;
+                }
+            }
         }
-        const Eigen::Vector3d Y = S2.centre() + ex.t * (q - S2.centre());
-        const StarPatch::Located loc = S2.locate(Y);
-        t = S2.tets()[loc.tet];
-        b = loc.b;
+        map_exact(S1, S2, tt, t, b, forward);
+    }
+    void map_exact(
+        const StarPatch& S1,
+        const StarPatch& S2,
+        const Tet& tt,
+        Tet& t,
+        Eigen::Vector4d& b,
+        const bool forward) const
+    {
+        QBary q = bary_q(b);
+        exact_core(S1, S2, tt, t, q, forward);
+        b = bary_d(q);
+    }
+    void map_q(Tet& t, QBary& b, const bool forward, const size_t terms) const override
+    {
+        const StarPatch& S1 = forward ? *Sb : *Sa;
+        const StarPatch& S2 = forward ? *Sa : *Sb;
+        const Tet& tt = S1.tets()[*S1.index_of(t)];
+        exact_core(S1, S2, tt, t, b, forward);
+        round_bary(b, terms);
+    }
+    /// The radial map exactly: (t, b), b exact in t's order, to the tet of S2 holding the image
+    /// and its exact coordinates; across the cap by the cap map's exact form where it has one.
+    void exact_core(
+        const StarPatch& S1,
+        const StarPatch& S2,
+        const Tet& tt,
+        Tet& t,
+        QBary& b,
+        const bool forward) const
+    {
+        using Q = wmtk::Rational;
+        std::array<Q, 4> w;
+        std::array<QPoint, 4> corners;
+        std::array<const QPoint*, 4> cp;
+        for (int k = 0; k < 4; ++k) {
+            w[k] = b[index_in(t, tt[k])];
+            if (w[k].get_sign() < 0) w[k] = Q(0.);
+            corners[k] = S1.exact(tt[k]);
+            cp[k] = &corners[k];
+        }
+        const QPoint X = q_combine(w, cp);
+        StarPatch::ExactExit ex;
+        try {
+            ex = S1.exit(X);
+        } catch (const std::runtime_error&) {
+            throw Fail("radial: a point out of its patch");
+        }
+        const Tri& f = S1.faces()[ex.face];
+        std::array<QPoint, 3> qc;
+        std::array<const QPoint*, 3> qp;
+        std::array<Q, 3> qw;
+        if (fixed.count(f)) {
+            for (int k = 0; k < 3; ++k) {
+                qc[k] = S2.exact(f[k]);
+                qw[k] = ex.w[k];
+            }
+        } else if (cap.q) {
+            const auto [g, w2] = cap.q(f, ex.w, forward);
+            for (int k = 0; k < 3; ++k) {
+                qc[k] = S2.exact(g[k]);
+                qw[k] = w2[k].get_sign() < 0 ? Q(0.) : w2[k];
+            }
+        } else {
+            const Eigen::Vector3d wd(ex.w[0].to_double(), ex.w[1].to_double(), ex.w[2].to_double());
+            const auto [g, w2] = cap(f, wd, forward);
+            for (int k = 0; k < 3; ++k) {
+                qc[k] = S2.exact(g[k]);
+                qw[k] = Q(std::max(w2[k], 0.));
+            }
+        }
+        for (int k = 0; k < 3; ++k) qp[k] = &qc[k];
+        const QPoint q = q_combine(qw, qp);
+        const QPoint& s2 = S2.exact_centre();
+        QPoint Y;
+        for (int d = 0; d < 3; ++d) Y[d] = s2[d] + ex.t * (q[d] - s2[d]);
+        const auto loc = S2.locate_exact(Y);
+        if (!loc) throw Fail("radial: an image out of its patch");
+        t = S2.tets()[loc->first];
+        b = loc->second;
     }
     size_t bytes() const override
     {
@@ -421,6 +830,51 @@ struct SplitPair : Pair
         for (int k = 0; k < 4; ++k) b[k] = nb[nt[k]];
         t = nt;
     }
+    void map_q(Tet& t, QBary& b, const bool forward, const size_t terms) const override
+    {
+        // as map(), in rationals: it only moves shares of coordinates around, exactly
+        std::map<Vid, Rat> lam;
+        for (int k = 0; k < 4; ++k) lam[t[k]] = b[k];
+        const auto in_common = [this](Vid v) {
+            return std::find(common.begin(), common.end(), v) != common.end();
+        };
+        std::map<Vid, Rat> nb;
+        Tet nt;
+        const Rat n_common = Rat(double(common.size()));
+        if (forward) {
+            Vid lo = common[0];
+            for (const Vid v : common) {
+                if (lam[v] < lam[lo]) lo = v;
+            }
+            nt = t;
+            std::replace(nt.begin(), nt.end(), lo, m);
+            for (const Vid v : t) {
+                if (v != lo) nb[v] = in_common(v) ? lam[v] - lam[lo] : lam[v];
+            }
+            nb[m] = n_common * lam[lo];
+            nt = split.at(sorted(nt));
+        } else {
+            const Rat share = lam[m] / n_common;
+            std::set<Vid> want;
+            for (const Vid v : t) {
+                if (v != m) want.insert(v);
+            }
+            for (const Vid v : common) want.insert(v);
+            const auto it = std::find_if(removed.begin(), removed.end(), [&](const auto& kv) {
+                return std::set<Vid>(kv.first.begin(), kv.first.end()) == want;
+            });
+            if (it == removed.end()) throw Fail("split: no tet to unsplit into");
+            nt = it->second;
+            for (const Vid v : nt) {
+                Rat x = lam.count(v) ? lam[v] : Rat(0.);
+                if (in_common(v)) x = x + share;
+                nb[v] = x;
+            }
+        }
+        for (int k = 0; k < 4; ++k) b[k] = nb[nt[k]];
+        t = nt;
+        round_bary(b, terms);
+    }
     size_t bytes() const override
     {
         return sizeof(*this) + (removed.size() + split.size()) * 64 + common.size() * sizeof(Vid);
@@ -450,12 +904,23 @@ struct AtlasPair : Pair
     }
     void map(Tet& t, Eigen::Vector4d& b, const bool forward) const override
     {
+        QBary q = bary_q(b);
+        map_core(t, q, forward);
+        b = bary_d(q);
+    }
+    void map_q(Tet& t, QBary& b, const bool forward, const size_t terms) const override
+    {
+        map_core(t, b, forward);
+        round_bary(b, terms);
+    }
+    void map_core(Tet& t, QBary& b, const bool forward) const
+    {
         using atlas::Q;
-        // the point, exactly: its coordinates as rationals, made to sum to one
+        // the point, exactly
         std::array<Q, 4> w;
         Q sum(0.);
         for (int c = 0; c < 4; ++c) {
-            w[c] = Q(std::max(b[c], 0.));
+            w[c] = b[c].get_sign() < 0 ? Q(0.) : b[c];
             sum = sum + w[c];
         }
         if (sum.get_sign() <= 0) throw Fail("atlas: a point with no coordinates");
@@ -476,6 +941,9 @@ struct AtlasPair : Pair
             const Q x3 = p3[0] - a[0], y3 = p3[1] - a[1], z3 = p3[2] - a[2];
             return x1 * (y2 * z3 - y3 * z2) - y1 * (x2 * z3 - x3 * z2) + z1 * (x2 * y3 - x3 * y2);
         };
+        // the tets whose box (grown past a rounding) holds y's rounding first: a candidate
+        // filter; then every other
+        for (int pass = 0; pass < 2; ++pass)
         for (const Tet& t2 : T2) {
             Eigen::Vector3d lo = P[t2[0]], hi = lo;
             for (int c = 1; c < 4; ++c) {
@@ -483,7 +951,8 @@ struct AtlasPair : Pair
                 hi = hi.cwiseMax(P[t2[c]]);
             }
             const double m = 1e-12 * ((hi - lo).maxCoeff() + hi.cwiseAbs().maxCoeff() + lo.cwiseAbs().maxCoeff());
-            if (((yd.array() < lo.array() - m) || (yd.array() > hi.array() + m)).any()) continue;
+            const bool in_box = !((yd.array() < lo.array() - m) || (yd.array() > hi.array() + m)).any();
+            if (in_box != (pass == 0)) continue;
             const Q v = det(Pq[t2[0]], Pq[t2[1]], Pq[t2[2]], Pq[t2[3]]);
             if (v.get_sign() == 0) continue;
             std::array<Q, 4> l;
@@ -496,7 +965,7 @@ struct AtlasPair : Pair
             }
             if (!in) continue;
             t = t2;
-            for (int c = 0; c < 4; ++c) b[c] = l[c].to_double();
+            for (int c = 0; c < 4; ++c) b[c] = l[c];
             return;
         }
         throw Fail("atlas: an image in no tet of the side");
@@ -582,6 +1051,81 @@ struct CellIndex
         }
         return out;
     }
+    /// map(), exactly: the cells' sub-face corners and layouts taken as exact; the piece holding
+    /// the point exactly (else the one it is nearest), the face after holding its image exactly.
+    std::pair<uint64_t, QW> map_q(const uint64_t fid, const QW& bs, const bool forward) const
+    {
+        using Q = Rat;
+        const int src = forward ? 0 : 1;
+        const auto it = index[src].find(fid);
+        if (it == index[src].end()) return {fid, bs};
+        // 3x3 and 2x2 solves by Cramer's rule
+        const auto det3 = [](const std::array<QW, 3>& c) {
+            return c[0][0] * (c[1][1] * c[2][2] - c[1][2] * c[2][1]) -
+                   c[1][0] * (c[0][1] * c[2][2] - c[0][2] * c[2][1]) +
+                   c[2][0] * (c[0][1] * c[1][2] - c[0][2] * c[1][1]);
+        };
+        const auto qv = [](const Eigen::Vector3d& v) { return QW{{Q(v[0]), Q(v[1]), Q(v[2])}}; };
+        std::optional<std::pair<size_t, std::array<Q, 2>>> best;
+        Q best_min(0.);
+        for (const auto& [c, p] : it->second) {
+            const SurfaceMap::Face& piece = forward ? cells[c]->before[p] : cells[c]->after[p];
+            const std::array<QW, 3> S = {{qv(piece.sub[0]), qv(piece.sub[1]), qv(piece.sub[2])}};
+            const Q D = det3(S);
+            if (D.get_sign() == 0) continue;
+            std::array<Q, 3> lam;
+            for (int k = 0; k < 3; ++k) {
+                std::array<QW, 3> Sk = S;
+                Sk[k] = bs;
+                lam[k] = det3(Sk) / D;
+            }
+            // homogeneous: the corners' doubles need not sum to one, and the image is scaled to
+            // sum to one, so the coordinates are too -- which makes the map back the exact inverse
+            {
+                const Q sum = lam[0] + lam[1] + lam[2];
+                if (sum.get_sign() == 0) continue;
+                for (auto& l : lam) l = l / sum;
+            }
+            const Q mn = std::min({lam[0], lam[1], lam[2]});
+            if (best && !(mn > best_min)) continue;
+            std::array<Q, 2> q = {{Q(0.), Q(0.)}};
+            for (int k = 0; k < 3; ++k) {
+                for (int d = 0; d < 2; ++d) q[d] = q[d] + lam[k] * Q(piece.uv[k][d]);
+            }
+            best = std::make_pair(c, q);
+            best_min = mn;
+            if (mn.get_sign() >= 0) break;
+        }
+        if (!best) return {fid, bs};
+        const auto& dst = forward ? cells[best->first]->after : cells[best->first]->before;
+        const std::array<Q, 2>& q = best->second;
+        std::optional<std::pair<uint64_t, QW>> out;
+        Q out_min(0.);
+        for (const SurfaceMap::Face& g : dst) {
+            const Q ax(g.uv[0][0]), ay(g.uv[0][1]);
+            const Q e1x = Q(g.uv[1][0]) - ax, e1y = Q(g.uv[1][1]) - ay;
+            const Q e2x = Q(g.uv[2][0]) - ax, e2y = Q(g.uv[2][1]) - ay;
+            const Q D = e1x * e2y - e1y * e2x;
+            if (D.get_sign() == 0) continue;
+            const Q rx = q[0] - ax, ry = q[1] - ay;
+            const Q l1 = (rx * e2y - ry * e2x) / D, l2 = (e1x * ry - e1y * rx) / D;
+            const std::array<Q, 3> l = {{Q(1.) - l1 - l2, l1, l2}};
+            const Q mn = std::min({l[0], l[1], l[2]});
+            if (out && !(mn > out_min)) continue;
+            QW w = {{Q(0.), Q(0.), Q(0.)}};
+            for (int k = 0; k < 3; ++k) {
+                const Q lk = l[k].get_sign() < 0 ? Q(0.) : l[k];
+                for (int d = 0; d < 3; ++d) w[d] = w[d] + lk * Q(g.sub[k][d]);
+            }
+            const Q sum = w[0] + w[1] + w[2];
+            for (auto& x : w) x = x / sum;
+            out = std::make_pair(g.fid, w);
+            out_min = mn;
+            if (mn.get_sign() >= 0) break;
+        }
+        if (!out) return {fid, bs};
+        return *out;
+    }
 };
 
 /// Builds one operation's map.
@@ -614,6 +1158,8 @@ public:
         if (e.has_exact()) {
             m_Xb = e.exact_positions();
             m_Xa = e.exact_positions_after();
+            set_twin(m_Pb, m_Xb);
+            set_twin(m_Pa, m_Xa);
         }
         for (const Tet& t : m_K) {
             const int o = m_Xb.empty()
@@ -674,19 +1220,10 @@ private:
     std::shared_ptr<StarPatch> embed(const Tets& T, const Positions& P, bool force, bool& real)
     {
         if (!force) {
-            if (auto S = StarPatch::make(T, P)) {
-                bool thin = false;
-                if (const auto c = centre_of(*S, &thin)) {
-                    S->set_centre(*c);
-                    if (thin && S->boundary_apex()) {
-                        // a kernel too thin for the LP: the spherical embedding, if its centre is
-                        // farther from the face planes, relative to the patch
-                        auto S2 = spherical_patch(T, P);
-                        if (S2 && S2->margin() > S->margin()) {
-                            real = false;
-                            return S2;
-                        }
-                    }
+            // the real geometry, exactly where the history holds exact positions, however thin
+            // its kernel: the radial map then evaluates it exactly where doubles cannot
+            if (auto S = StarPatch::make(T, P, twin(P))) {
+                if (place_centre(*S)) {
                     real = true;
                     return std::make_shared<StarPatch>(std::move(*S));
                 }
@@ -697,10 +1234,7 @@ private:
         for (const auto& Q : {bowl(T, P), convex(T, P)}) {
             if (!Q) continue;
             if (auto S = StarPatch::make(T, *Q)) {
-                if (const auto c = centre_of(*S)) {
-                    S->set_centre(*c);
-                    return std::make_shared<StarPatch>(std::move(*S));
-                }
+                if (place_centre(*S)) return std::make_shared<StarPatch>(std::move(*S));
             }
         }
         throw Fail("no star-shaped embedding");
@@ -711,16 +1245,45 @@ private:
         if (!Q) return nullptr;
         auto S = StarPatch::make(T, *Q);
         if (!S) return nullptr;
-        const auto c = centre_of(*S);
-        if (!c) return nullptr;
-        S->set_centre(*c);
+        if (!place_centre(*S)) return nullptr;
         return std::make_shared<StarPatch>(std::move(*S));
     }
     bool real_ok(const Tets& Tb, const Tets& Ta, const Positions& Pb, const Positions& Pa) const
     {
         for (const auto& [T, P] : {std::make_pair(&Tb, &Pb), std::make_pair(&Ta, &Pa)}) {
-            const auto S = StarPatch::make(*T, *P);
-            if (!S || !centre_of(*S)) return false;
+            auto S = StarPatch::make(*T, *P, twin(*P));
+            if (!S || !place_centre(*S)) return false;
+        }
+        return true;
+    }
+    /// The exact twin of positions the builder made (the history's, a decomposition's states):
+    /// the same layout, exactly; nothing for positions that are their own (all doubles). A twin
+    /// is kept with the positions it was made for, and serves only positions equal to them.
+    const QPositions* twin(const Positions& P) const
+    {
+        const auto it = m_twin.find(&P);
+        if (it == m_twin.end()) return nullptr;
+        const Positions& kept = it->second.first;
+        if (kept.size() != P.size() ||
+            (!P.empty() && std::memcmp(kept.data(), P.data(), P.size() * sizeof(P[0])) != 0)) {
+            return nullptr;
+        }
+        return &it->second.second;
+    }
+    /// P's twin, or P exactly.
+    QPositions twin_or_exact(const Positions& P) const
+    {
+        if (const auto* q = twin(P)) return *q;
+        return to_q(P);
+    }
+    void set_twin(const Positions& P, QPositions q) { m_twin[&P] = {P, std::move(q)}; }
+    /// Whether doubles may evaluate a pair of these patches (RadialPair::doubles).
+    static bool doubles_ok(const StarPatch& a, const StarPatch& b)
+    {
+        const double kWell = std::ldexp(1., -20);
+        for (const StarPatch* S : {&a, &b}) {
+            if (S->off_doubles() || !S->centre_is_double()) return false;
+            if (!(S->conditioning() >= kWell)) return false;
         }
         return true;
     }
@@ -750,14 +1313,15 @@ private:
             p->real = rb || ra;
         } else {
             if (rb && ra) {
-                // a common centre makes the map the identity on the cone over the fixed faces
-                if (const auto s = kernel({p->Sb.get(), p->Sa.get()})) {
-                    p->Sb->set_centre(*s);
-                    p->Sa->set_centre(*s);
-                }
+                // a common centre makes the map the identity on the cone over the fixed faces:
+                // there the map keeps volume, however thin a tet
+                std::vector<Vid> ov(m_e.op_vertices.begin(), m_e.op_vertices.end());
+                if (!common_centre(*p->Sb, *p->Sa, ov)) ++m_stats.two_centres;
             }
             p->real = rb && ra;
         }
+        p->doubles = doubles_ok(*p->Sb, *p->Sa);
+        if (!p->doubles) ++m_stats.exact_pairs;
         ++(p->real ? m_stats.real_pairs : m_stats.fallback_pairs);
         m_op->pairs.push_back(std::move(p));
     }
@@ -774,7 +1338,7 @@ private:
         const auto cells = m_cell_index;
         const VolumeMap::Faces* F = &m_faces;
         const bool barycentric = m_cells.empty() && m_e.op == history::VolumeOp::smooth;
-        return [=](const Tri& face, const Eigen::Vector3d& w, const bool forward) -> FacePoint {
+        CapFn out = [=](const Tri& face, const Eigen::Vector3d& w, const bool forward) -> FacePoint {
             if (barycentric) return {face, w}; // a move the surface map keeps barycentric
             const Rename& to_r = forward ? to_real_b : to_real_a;
             const Rename& from_r = forward ? from_real_a : from_real_b;
@@ -794,6 +1358,35 @@ private:
             for (int k = 0; k < 3; ++k) w2[index_in(g2, stored2[k])] = b2[k];
             return from_r ? from_r(g2, w2) : FacePoint{g2, w2};
         };
+        // the same exactly: the cells' layouts (doubles) taken as exact, so the cap map is one
+        // piecewise linear map both ways
+        const auto rename_q = [](const Rename& r, const Tri& f, const QW& w) -> QFacePoint {
+            if (!r) return {f, w};
+            if (r.q) return r.q(f, w);
+            const auto [g, wd] = r(f, Eigen::Vector3d(w[0].to_double(), w[1].to_double(), w[2].to_double()));
+            return {g, QW{{Rat(wd[0]), Rat(wd[1]), Rat(wd[2])}}};
+        };
+        out.q = [=](const Tri& face, const QW& w, const bool forward) -> QFacePoint {
+            if (barycentric) return {face, w};
+            const Rename& to_r = forward ? to_real_b : to_real_a;
+            const Rename& from_r = forward ? from_real_a : from_real_b;
+            const auto& src = forward ? F->before : F->after;
+            const auto& dst = forward ? F->after : F->before;
+            const auto [g, wg] = rename_q(to_r, face, w);
+            const auto* it = VolumeMap::Faces::find(src, g);
+            if (!it) throw Fail("cap point on a face that is not tracked");
+            QW bs;
+            for (int k = 0; k < 3; ++k) bs[k] = wg[index_in(g, it->stored[k])];
+            const auto [fid2, b2] = cells->map_q(it->fid, bs, forward);
+            const auto* jt = VolumeMap::Faces::by_fid(dst, fid2);
+            if (!jt) throw Fail("cap point mapped onto a face not among the tets");
+            const Tri g2 = jt->face;
+            const Tri& stored2 = jt->stored;
+            QW w2;
+            for (int k = 0; k < 3; ++k) w2[index_in(g2, stored2[k])] = b2[k];
+            return rename_q(from_r, g2, w2);
+        };
+        return out;
     }
     static CapFn no_cap()
     {
@@ -846,20 +1439,32 @@ private:
         }
     }
     /// Positions for a decomposition's states: every virtual vertex at its chord's midpoint
-    /// once split (an exact subdivision), then where lp_place() puts it after the collapse.
-    std::pair<Positions, Positions>
-    virtual_states(const Decomposition& d, const Positions& pos, const Vid j) const
+    /// once split (an exact subdivision: exactly, in their twins), then where lp_place() puts
+    /// it after the collapse.
+    void virtual_states(
+        const Decomposition& d,
+        const Positions& pos,
+        const Vid j,
+        Positions& p1,
+        Positions& p2)
     {
-        Positions p1 = pos;
+        QPositions q1 = twin_or_exact(pos);
+        p1 = pos;
         std::vector<Vid> W;
+        const wmtk::Rational half(0.5);
         for (const auto& [w, x] : d.virtuals) {
             make_room(p1, w);
-            p1[w] = (pos[j] + pos[x]) / 2;
+            if (q1.size() <= w) q1.resize(size_t(w) + 1, to_q(Eigen::Vector3d::Zero()));
+            for (int c = 0; c < 3; ++c) q1[w][c] = (q1[j][c] + q1[x][c]) * half;
+            p1[w] = to_d(q1[w]);
             W.push_back(w);
         }
-        Positions p2 = p1;
+        p2 = p1;
         if (!W.empty()) lp_place(W, d.collapsed, p2);
-        return {p1, p2};
+        QPositions q2 = q1;
+        for (const Vid w : W) q2[w] = to_q(p2[w]);
+        set_twin(p1, std::move(q1));
+        set_twin(p2, std::move(q2));
     }
     /// The positions of a decomposition step, before and after.
     std::pair<const Positions*, const Positions*> state_positions(
@@ -918,6 +1523,7 @@ private:
         for (const auto& p : m_op->pairs) {
             if (dynamic_cast<const RadialPair*>(p.get())) {
                 --(p->real ? m_stats.real_pairs : m_stats.fallback_pairs);
+                if (!static_cast<const RadialPair*>(p.get())->doubles) --m_stats.exact_pairs;
             }
         }
         m_op->pairs.clear();
@@ -1298,7 +1904,7 @@ private:
                 std::string why;
                 dec = decompose_collapse(m_K, i, j, m_surf_b, m_n, &why);
                 if (!dec) throw Fail("collapse decomposition: " + why);
-                std::tie(p1, p2) = virtual_states(*dec, Pb, j);
+                virtual_states(*dec, Pb, j, p1, p2);
                 added.assign(dec->pairs.size(), 0);
                 ++m_stats.decompositions;
             }
@@ -1369,14 +1975,25 @@ private:
         if (!p) throw Fail("collapse (reverse): the interior collapse is not a pair");
         Positions mid = Pb;
         mid[i] = Pa[j];
+        if (const auto* qb = twin(Pb)) {
+            QPositions q = *qb;
+            q[i] = twin_or_exact(Pa)[j];
+            set_twin(mid, std::move(q));
+        }
         add("interior j->i", Tj, Ta, p->fixed, Pb, mid, no_cap());
         const auto K2 = collapse(m_K, j, i);
         if (!K2) throw Fail("collapse (reverse): the collapse makes a tet twice");
         Positions after = Pa;
         after[i] = Pa[j];
+        if (const auto* qa = twin(Pa)) {
+            QPositions q = *qa;
+            q[i] = (*qa)[j];
+            set_twin(after, std::move(q));
+        }
         m_op->rename[j] = i;
         const auto rename_to = [](const Vid from, const Vid to) {
-            return [from, to](const Tri& f, const Eigen::Vector3d& w) -> FacePoint {
+            Rename r;
+            r.d = [from, to](const Tri& f, const Eigen::Vector3d& w) -> FacePoint {
                 Tri g = f;
                 std::replace(g.begin(), g.end(), from, to);
                 const Tri gs = sorted(g);
@@ -1384,6 +2001,15 @@ private:
                 for (int k = 0; k < 3; ++k) ws[index_in(gs, g[k])] = w[k];
                 return {gs, ws};
             };
+            r.q = [from, to](const Tri& f, const QW& w) -> QFacePoint {
+                Tri g = f;
+                std::replace(g.begin(), g.end(), from, to);
+                const Tri gs = sorted(g);
+                QW ws;
+                for (int k = 0; k < 3; ++k) ws[index_in(gs, g[k])] = w[k];
+                return {gs, ws};
+            };
+            return r;
         };
         const CapFn cap = cell_cap(nullptr, nullptr, rename_to(i, j), rename_to(j, i));
         for (const Tets& M : sides(*K2, i, m_surf_b)) {
@@ -1528,8 +2154,19 @@ private:
         const Vid m = m_n;
         pos = Pb;
         make_room(pos, m);
-        pos[m] = Eigen::Vector3d::Zero();
-        for (const Vid v : common) pos[m] += Pb[v] / double(common.size());
+        // the split point exactly at the centroid of the shared edge (face), in pos's twin
+        {
+            QPositions q = twin_or_exact(Pb);
+            if (q.size() <= m) q.resize(size_t(m) + 1, to_q(Eigen::Vector3d::Zero()));
+            const wmtk::Rational n(double(common.size()));
+            for (int c = 0; c < 3; ++c) {
+                wmtk::Rational sum(0.);
+                for (const Vid v : common) sum = sum + q[v][c];
+                q[m][c] = sum / n;
+            }
+            pos[m] = to_d(q[m]);
+            set_twin(pos, std::move(q));
+        }
         split_all = std::make_shared<SplitPair>();
         split_all->common.assign(common.begin(), common.end());
         split_all->m = m;
@@ -1596,10 +2233,11 @@ private:
         auto d = decompose_collapse(Kmc, m, *apex, surf1, m + 1, &why);
         if (!d) throw Fail("swap decomposition: " + why);
         dec = std::move(*d);
-        std::tie(p1, p2) = virtual_states(dec, pos, *apex);
+        virtual_states(dec, pos, *apex, p1, p2);
         const std::vector<Vid> cv(common.begin(), common.end());
         // a piece of a split face (holding m) <-> the face it halves
-        const Rename to_real_b = [=](const Tri& f, const Eigen::Vector3d& w) -> FacePoint {
+        Rename to_real_b, from_real_b;
+        to_real_b.d = [=](const Tri& f, const Eigen::Vector3d& w) -> FacePoint {
             if (!contains(f, m)) return {f, w};
             const Tri g = sub_of.at(f);
             Eigen::Vector3d out = Eigen::Vector3d::Zero();
@@ -1616,7 +2254,7 @@ private:
             }
             return {g, out};
         };
-        const Rename from_real_b = [=](const Tri& g, const Eigen::Vector3d& w) -> FacePoint {
+        from_real_b.d = [=](const Tri& g, const Eigen::Vector3d& w) -> FacePoint {
             bool split = false;
             for (const auto& [piece, parent] : sub_of) split = split || parent == g;
             if (!split) return {g, w};
@@ -1642,10 +2280,58 @@ private:
             nb[m] = double(cin.size()) * lam[lo];
             return {f, Eigen::Vector3d(nb[f[0]], nb[f[1]], nb[f[2]])};
         };
+        // the same exactly: a split face's piece and the face it halves, coordinates moved
+        // between them as rationals
+        to_real_b.q = [=](const Tri& f, const QW& w) -> QFacePoint {
+            if (!contains(f, m)) return {f, w};
+            const Tri g = sub_of.at(f);
+            QW out = {{Rat(0.), Rat(0.), Rat(0.)}};
+            int n_in = 0;
+            for (const Vid x : cv) n_in += contains(g, x);
+            const Rat nq = Rat(double(n_in));
+            for (int k = 0; k < 3; ++k) {
+                if (f[k] == m) {
+                    for (const Vid u : cv) {
+                        if (contains(g, u)) out[index_in(g, u)] = out[index_in(g, u)] + w[k] / nq;
+                    }
+                } else {
+                    out[index_in(g, f[k])] = out[index_in(g, f[k])] + w[k];
+                }
+            }
+            return {g, out};
+        };
+        from_real_b.q = [=](const Tri& g, const QW& w) -> QFacePoint {
+            bool split = false;
+            for (const auto& [piece, parent] : sub_of) split = split || parent == g;
+            if (!split) return {g, w};
+            std::map<Vid, Rat> lam;
+            for (int k = 0; k < 3; ++k) lam[g[k]] = w[k];
+            std::vector<Vid> cin;
+            for (const Vid u : cv) {
+                if (contains(g, u)) cin.push_back(u);
+            }
+            Vid lo = cin[0];
+            for (const Vid u : cin) {
+                if (lam[u] < lam[lo]) lo = u;
+            }
+            Tri f = g;
+            std::replace(f.begin(), f.end(), lo, m);
+            f = sorted(f);
+            std::map<Vid, Rat> nb;
+            for (const Vid v : g) {
+                if (v == lo) continue;
+                const bool in = std::find(cin.begin(), cin.end(), v) != cin.end();
+                nb[v] = in ? lam[v] - lam[lo] : lam[v];
+            }
+            nb[m] = Rat(double(cin.size())) * lam[lo];
+            return {f, QW{{nb[f[0]], nb[f[1]], nb[f[2]]}}};
+        };
         cap = cell_cap(to_real_b, from_real_b);
     }
 
     VolumeMapOptions::Atlas m_use_atlas;
+    /// Exact twins of positions (twin()).
+    std::map<const Positions*, std::pair<Positions, QPositions>> m_twin;
     const history::VolumeEdit& m_e;
     const VolumeMap::Faces& m_faces;
     std::vector<const SurfaceMap::Cell*> m_cells;
@@ -1670,6 +2356,8 @@ void add(VolumeMapStats& to, const VolumeMapStats& from)
     for (const auto& [why, n] : from.failures) to.failures[why] += n;
     to.real_pairs += from.real_pairs;
     to.fallback_pairs += from.fallback_pairs;
+    to.exact_pairs += from.exact_pairs;
+    to.two_centres += from.two_centres;
     to.decompositions += from.decompositions;
     to.atlas_pairs += from.atlas_pairs;
     to.atlas_refused += from.atlas_refused;
@@ -1818,7 +2506,21 @@ VolumeMap::VolumeMap(
             lo = lo.cwiseMin(x);
             hi = hi.cwiseMax(x);
         }
-        m_boxes.emplace_back(lo, hi);
+        // and the exact positions, rounded, and a rounding more: a point on the box's side,
+        // rounded, is still in it (the box only picks the points to look at)
+        if (e.has_exact()) {
+            for (const auto& Q : {e.exact_positions(), e.exact_positions_after()}) {
+                for (const auto& x : Q) {
+                    const Eigen::Vector3d d = to_d(x);
+                    if (!d.allFinite()) continue;
+                    lo = lo.cwiseMin(d);
+                    hi = hi.cwiseMax(d);
+                }
+            }
+        }
+        const Eigen::Vector3d pad =
+            Eigen::Vector3d::Constant(std::ldexp(std::max(lo.cwiseAbs().maxCoeff(), hi.cwiseAbs().maxCoeff()), -50));
+        m_boxes.emplace_back(lo - pad, hi + pad);
     }
     m_shared->built.assign(m_volume.edits.size(), 0);
     if (!m_boxes.empty()) {
@@ -2042,9 +2744,15 @@ std::string VolumeMap::trace(const size_t k, const Eigen::Vector3d& x) const
     const auto& e = m_volume.edits[k];
     const Tets Ta = e.tets_after();
     const EditGeometry geo(e);
+    std::optional<ExactPoint> carried;
     auto step = [&](const Eigen::Vector3d& p, const bool forward) -> std::optional<Eigen::Vector3d> {
         const Tets& T1 = forward ? e.tets : Ta;
-        const auto loc = geo.locate(forward ? 0 : 1, T1, p, [](size_t) { return true; });
+        const auto loc = geo.locate(
+            forward ? 0 : 1,
+            T1,
+            p,
+            [](size_t) { return true; },
+            carried ? &*carried : nullptr);
         if (!loc) {
             out << "  not located\n";
             return std::nullopt;
@@ -2094,8 +2802,22 @@ std::string VolumeMap::trace(const size_t k, const Eigen::Vector3d& x) const
             out << "  fail: " << f.what() << "\n";
             return std::nullopt;
         }
-        for (const Pair* q : used) out << "    pair " << q->kind << (q->real ? " real" : " fallback") << "\n";
-        const Eigen::Vector3d y = geo.place(forward ? 1 : 0, t, b);
+        for (const Pair* q : used) {
+            out << "    pair " << q->kind << (q->real ? " real" : " fallback");
+            if (const auto* rp = dynamic_cast<const RadialPair*>(q)) {
+                out << (rp->doubles ? ", doubles" : ", exact") << "; before: conditioning "
+                    << rp->Sb->conditioning() << " margin " << rp->Sb->margin()
+                    << (rp->Sb->centre_is_double() ? "" : " exact centre")
+                    << (rp->Sb->off_doubles() ? " off doubles" : "") << "; after: conditioning "
+                    << rp->Sa->conditioning() << " margin " << rp->Sa->margin()
+                    << (rp->Sa->centre_is_double() ? "" : " exact centre")
+                    << (rp->Sa->off_doubles() ? " off doubles" : "")
+                    << (rp->Sb->exact_centre() == rp->Sa->exact_centre() ? "; one centre" : "; two centres");
+            }
+            out << "\n";
+        }
+        carried = geo.place_exact(forward ? 1 : 0, t, b);
+        const Eigen::Vector3d y = to_d(*carried);
         {
             // how thin the tet the point lands in is: its volume over its longest edge cubed
             const Positions& P = geo.X[forward ? 1 : 0];
@@ -2110,11 +2832,51 @@ std::string VolumeMap::trace(const size_t k, const Eigen::Vector3d& x) const
             << " at " << y.transpose() << "\n";
         return y;
     };
-    out << "op " << k << " at " << x.transpose() << "\n";
+    out << "op " << k << " at " << x.transpose() << " (surface edits " << e.n_edits << ")\n";
     const auto y = step(x, true);
     if (!y) return out.str();
     const auto z = step(*y, false);
     if (z) out << "  back off by " << (*z - x).norm() << "\n";
+    // the same at 2 doubles, exact coordinates through the pairs
+    {
+        const ExactPoint x0 = to_q(x);
+        ExactPoint p = x0;
+        for (const bool fw : {true, false}) {
+            const Tets& T1 = fw ? e.tets : Ta;
+            const auto lq = geo.locate_q(fw ? 0 : 1, T1, p, [](size_t) { return true; });
+            if (!lq) {
+                out << "  precise: not located\n";
+                return out.str();
+            }
+            Tet t = T1[lq->first];
+            QBary bq = lq->second;
+            try {
+                for (const auto& pr : om->pairs) {
+                    if (!pr->has(t, fw)) continue;
+                    if (const auto* rp = dynamic_cast<const RadialPair*>(pr.get())) {
+                        out << "  precise pair " << rp->kind << (rp->cap.q ? ", exact cap" : ", cap in doubles")
+                            << (rp->Sb == rp->Sa ? " shared" : "") << "\n";
+                    } else {
+                        out << "  precise pair " << pr->kind << "\n";
+                    }
+                }
+                om->apply_q(t, bq, fw, 9);
+            } catch (const Fail& f) {
+                out << "  precise: fail " << f.what() << "\n";
+                return out.str();
+            }
+            round_bary(bq, 9);
+            p = geo.place_q(fw ? 1 : 0, t, bq);
+            out << "  precise " << (fw ? "forward" : "back") << " -> (" << t[0] << " " << t[1] << " "
+                << t[2] << " " << t[3] << ") b " << bary_d(bq).transpose() << "\n";
+        }
+        Rat d2(0.);
+        for (int d = 0; d < 3; ++d) {
+            const Rat e = p[d] - x0[d];
+            d2 = d2 + e * e;
+        }
+        out << "  precise back off by " << std::sqrt(d2.to_double()) << " (exactly)\n";
+    }
     return out.str();
 }
 
@@ -2137,8 +2899,131 @@ std::vector<VolumePoint> VolumeMap::to_input(std::vector<VolumePoint> points) co
     return map(std::move(points), false);
 }
 
+namespace {
+
+/// A point exactly: its doubles and further terms summed.
+ExactPoint exact_of(const VolumePoint& p)
+{
+    ExactPoint q = to_q(p.position);
+    for (const auto& t : p.tail) {
+        for (int d = 0; d < 3; ++d) q[d] = q[d] + Rat(t[d]);
+    }
+    return q;
+}
+
+/// x as its rounding and `terms` doubles past it: position, then each term the rounding of
+/// what is left (a nonoverlapping expansion).
+void store(const ExactPoint& x, const size_t terms, VolumePoint& p)
+{
+    ExactPoint r = x;
+    p.position = to_d(r);
+    for (int d = 0; d < 3; ++d) r[d] = r[d] - Rat(p.position[d]);
+    p.tail.clear();
+    // exactly `terms` terms, zeros once what is left is zero: the count is the precision the
+    // point is carried at when mapped again
+    for (size_t k = 0; k < terms; ++k) {
+        const Eigen::Vector3d t = to_d(r);
+        p.tail.push_back(t);
+        for (int d = 0; d < 3; ++d) r[d] = r[d] - Rat(t[d]);
+    }
+}
+
+} // namespace
+
 std::vector<VolumePoint> VolumeMap::map(std::vector<VolumePoint> pts, const bool forward) const
 {
+    // A point stored with L further terms is carried through the operations at K(L) doubles:
+    // as doubles for L = 0, else with exact coordinates through each pair, rounded to L + 1
+    // doubles between them (so a point mapped back with its terms takes the same path).
+    const auto K = [](const size_t L) { return L == 0 ? size_t(0) : L + 1; };
+    std::vector<std::optional<ExactPoint>> fin;
+    std::vector<VolumePoint> out = map_once(pts, forward, fin);
+    std::vector<size_t> level(out.size(), 0);
+    for (size_t n = 0; n < out.size(); ++n) {
+        level[n] = pts[n].tail.size();
+        if (fin[n]) store(*fin[n], level[n], out[n]);
+    }
+    if (!m_options.certify) return out;
+    // Checked by mapping the stored point back: one that does not return to the point it
+    // started as, to source_accuracy of the diagonal, is mapped again a level more precisely
+    // and stored with a term more.
+    const double diagonal = (m_grid_hi - m_grid_lo).norm();
+    const Rat acc2(std::pow(m_options.source_accuracy * diagonal, 2));
+    std::vector<size_t> pending;
+    for (size_t n = 0; n < out.size(); ++n) {
+        if (fin[n]) pending.push_back(n);
+    }
+    VolumeMapStats seen;
+    constexpr size_t kMostTerms = 8;
+    while (!pending.empty()) {
+        std::vector<VolumePoint> q;
+        std::vector<size_t> prec;
+        for (const size_t n : pending) {
+            q.push_back(out[n]);
+            prec.push_back(K(level[n]));
+        }
+        std::vector<std::optional<ExactPoint>> back_exact;
+        const std::vector<VolumePoint> back = map_once(q, !forward, back_exact, false, &prec);
+        std::vector<size_t> missed;
+        for (size_t m = 0; m < pending.size(); ++m) {
+            const size_t n = pending[m];
+            const ExactPoint b = back_exact[m] ? *back_exact[m] : exact_of(back[m]);
+            const ExactPoint a = exact_of(pts[n]);
+            Rat d2(0.);
+            for (int d = 0; d < 3; ++d) {
+                const Rat e = b[d] - a[d];
+                d2 = d2 + e * e;
+            }
+            if (!(d2 <= acc2)) missed.push_back(n);
+        }
+        if (missed.empty()) break;
+        // the missed points again, a level more precisely
+        std::vector<VolumePoint> again;
+        std::vector<size_t> again_prec, next;
+        for (const size_t n : missed) {
+            if (level[n] + 1 > kMostTerms) {
+                ++seen.uncertified;
+                continue;
+            }
+            ++level[n];
+            again.push_back(pts[n]);
+            again_prec.push_back(K(level[n]));
+            next.push_back(n);
+        }
+        if (next.empty()) break;
+        std::vector<std::optional<ExactPoint>> again_exact;
+        const std::vector<VolumePoint> redo = map_once(again, forward, again_exact, false, &again_prec);
+        for (size_t m = 0; m < next.size(); ++m) {
+            const size_t n = next[m];
+            out[n] = redo[m];
+            if (again_exact[m]) {
+                fin[n] = again_exact[m];
+                store(*fin[n], level[n], out[n]);
+            }
+        }
+        pending = std::move(next);
+    }
+    for (const auto& p : out) {
+        if (!p.tail.empty()) {
+            ++seen.tailed;
+            seen.most_terms = std::max(seen.most_terms, p.tail.size());
+        }
+    }
+    std::lock_guard<std::mutex> lock(m_shared->mutex);
+    m_shared->stats.tailed += seen.tailed;
+    m_shared->stats.uncertified += seen.uncertified;
+    m_shared->stats.most_terms = std::max(m_shared->stats.most_terms, seen.most_terms);
+    return out;
+}
+
+std::vector<VolumePoint> VolumeMap::map_once(
+    std::vector<VolumePoint> pts,
+    const bool forward,
+    std::vector<std::optional<ExactPoint>>& exact_out,
+    const bool count,
+    const std::vector<size_t>* terms) const
+{
+    exact_out.assign(pts.size(), std::nullopt);
     if (pts.empty() || m_volume.edits.empty()) return pts;
     // A grid of the points in the operations' boxes, to find those in an operation's tets: a
     // point outside them all -- far off, or not a number -- is in none.
@@ -2176,6 +3061,19 @@ std::vector<VolumePoint> VolumeMap::map(std::vector<VolumePoint> pts, const bool
     // vertices not rounded yet can be 1e-17 of a regular one thick), which a rounded point may
     // be out of; between operations without exact positions it is its rounding.
     std::vector<std::optional<history::ExactPoint>> exact_at(pts.size());
+    std::vector<char> moved(pts.size(), 0);
+    // per point carried at K > 0 doubles: a bound on how far its last placement's rounding moved it
+    std::vector<double> placed_err(pts.size(), 0.);
+    // the precision each point is carried at: the caller's, else as many doubles as it has
+    // (position and tail), else doubles alone
+    std::vector<size_t> precision(pts.size(), 0);
+    for (size_t n = 0; n < pts.size(); ++n) {
+        precision[n] = terms ? (*terms)[n] : pts[n].tail.empty() ? 0 : pts[n].tail.size() + 1;
+    }
+    // a point given with further terms starts there, exactly
+    for (size_t n = 0; n < pts.size(); ++n) {
+        if (!pts[n].tail.empty() && pts[n].position.allFinite()) exact_at[n] = exact_of(pts[n]);
+    }
     // this call's points' stats, added to the map's at its end
     VolumeMapStats seen;
     const size_t n_edits = m_volume.edits.size();
@@ -2217,17 +3115,51 @@ std::vector<VolumePoint> VolumeMap::map(std::vector<VolumePoint> pts, const bool
         for (const size_t n : cand) {
             // the tet of the point's region holding it
             const bool any = pts[n].region == VolumePoint::kAnyRegion;
-            const auto loc = geo.locate(
-                s1,
-                T1,
-                pts[n].position,
-                [&](size_t t) { return any || R1[t] == pts[n].region; },
-                exact_at[n] ? &*exact_at[n] : nullptr);
-            if (!loc) continue;
-            const size_t bt = loc->tet;
-            const double best = loc->min_coordinate;
-            const Eigen::Vector4d bb = loc->b;
-            if (!(best >= -1e-9)) continue; // not in the operation's tets
+            const auto accept = [&](size_t t) { return any || R1[t] == pts[n].region; };
+            // carried at K doubles (exact coordinates through the pairs), or as doubles (K 0)
+            const size_t K = precision[n];
+            size_t bt = 0;
+            Eigen::Vector4d bb;
+            QBary bq;
+            if (K == 0) {
+                const auto loc = geo.locate(
+                    s1,
+                    T1,
+                    pts[n].position,
+                    accept,
+                    exact_at[n] ? &*exact_at[n] : nullptr);
+                if (!loc) continue;
+                bt = loc->tet;
+                bb = loc->b;
+                if (!(loc->min_coordinate >= -1e-9)) continue; // not in the operation's tets
+            } else {
+                if (!exact_at[n]) exact_at[n] = to_q(pts[n].position);
+                // a point as the caller gave it (position and tail) stands for the exact one
+                // it was stored from, to within its last term's rounding: off a face of its
+                // region's tets by at most that, it is in them
+                // How far the point may be from the one it stands for: placed in this call, by
+                // its last placement's rounding; given with terms, by its last term's rounding;
+                // given as doubles, by theirs (half a unit in the last place of each coordinate).
+                double slack = 0;
+                if (moved[n]) {
+                    slack = placed_err[n];
+                } else if (!pts[n].tail.empty()) {
+                    slack = std::sqrt(3.) * std::ldexp(pts[n].tail.back().cwiseAbs().maxCoeff(), -52);
+                } else {
+                    slack = std::sqrt(3.) * std::ldexp(pts[n].position.cwiseAbs().maxCoeff(), -52);
+                }
+                auto lq = geo.locate_q(s1, T1, *exact_at[n], accept, slack);
+                if (!lq && !moved[n] && pts[n].tail.empty() && geo.exact) {
+                    // Given as doubles, a point of the mesh as a file of the doubles has it: in
+                    // none of the tets at the exact positions, the tet at the doubles holding it,
+                    // exactly -- and then the point of the same coordinates in that tet at the
+                    // exact positions.
+                    lq = geo.locate_at_doubles(s1, T1, *exact_at[n], accept);
+                }
+                if (!lq) continue;
+                bt = lq->first;
+                bq = std::move(lq->second);
+            }
             if (any) pts[n].region = R1[bt];
             if (!tried) {
                 om = op(k);
@@ -2238,12 +3170,15 @@ std::vector<VolumePoint> VolumeMap::map(std::vector<VolumePoint> pts, const bool
                 continue;
             }
             Tet t = T1[bt];
-            Eigen::Vector4d b = bb.cwiseMax(0.);
-            b /= b.sum();
+            Eigen::Vector4d b = Eigen::Vector4d::Zero();
+            if (K == 0) {
+                b = bb.cwiseMax(0.);
+                b /= b.sum();
+            }
             const Tet t0 = t;
             bool mapped = false;
             try {
-                mapped = om->apply(t, b, forward);
+                mapped = K == 0 ? om->apply(t, b, forward) : om->apply_q(t, bq, forward, K);
             } catch (const Fail&) {
                 ++seen.through_failed;
                 continue;
@@ -2264,18 +3199,37 @@ std::vector<VolumePoint> VolumeMap::map(std::vector<VolumePoint> pts, const bool
                 std::all_of(t.begin(), t.end(), [&](Vid v) { return geo.stays(v); })) {
                 continue;
             }
-            if (geo.exact) {
+            // placed exactly, at the exact positions (or the doubles, exactly): the next
+            // operation locates the point so, whatever thin tets it lands in
+            if (K == 0) {
                 exact_at[n] = geo.place_exact(s2, t, b);
-                const auto& y = *exact_at[n];
-                move_point(n, Eigen::Vector3d(y[0].to_double(), y[1].to_double(), y[2].to_double()));
             } else {
-                exact_at[n].reset();
-                move_point(n, geo.place(s2, t, b));
+                // the coordinates rounded to K doubles in the tet (non-negative, so the point
+                // stays in it, and in its region), then placed exactly: never rounded in space
+                round_bary(bq, K);
+                exact_at[n] = geo.place_q(s2, t, bq);
+                // how far rounding the coordinates to K doubles can have moved it: each by a
+                // relative 2^-53K of at most 1, the sum renormalized -- at most 2^(5-53K) of
+                // the tet's longest edge. The next operation may find it out of its region's
+                // tets by that much (a point on a face between regions), and no more.
+                const Positions& P2 = geo.X[s2];
+                double diam = 0;
+                for (int a = 0; a < 4; ++a) {
+                    for (int c = a + 1; c < 4; ++c) diam = std::max(diam, (P2[t[a]] - P2[t[c]]).norm());
+                }
+                placed_err[n] = std::ldexp(diam, 5 - 53 * int(K));
             }
+            move_point(n, to_d(*exact_at[n]));
+            moved[n] = 1;
         }
     }
-    std::lock_guard<std::mutex> lock(m_shared->mutex);
-    add(m_shared->stats, seen);
+    if (count) {
+        std::lock_guard<std::mutex> lock(m_shared->mutex);
+        add(m_shared->stats, seen);
+    }
+    for (size_t n = 0; n < pts.size(); ++n) {
+        if (moved[n]) exact_out[n] = std::move(exact_at[n]);
+    }
     return pts;
 }
 

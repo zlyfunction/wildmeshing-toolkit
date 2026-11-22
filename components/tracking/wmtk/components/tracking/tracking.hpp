@@ -245,6 +245,11 @@ struct TetPoint
 {
     uint64_t tet = kNoId;
     Eigen::Vector4d bary = Eigen::Vector4d::Constant(0.25);
+    /// Further terms of the coordinates, past the doubles of `bary` (as SurfacePoint::lo, and
+    /// VolumePoint::tail for positions): coordinate k is bary[k] + sum of tail[i][k], exactly.
+    /// Empty for most points; a mapped point gets as many as its VolumePoint did (where doubles
+    /// cannot say which point it came from), and a point given with terms starts from that point.
+    std::vector<Eigen::Vector4d> tail;
 };
 
 /**

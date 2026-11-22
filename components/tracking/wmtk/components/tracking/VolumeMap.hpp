@@ -26,6 +26,13 @@ struct VolumePoint
     static constexpr uint32_t kAnyRegion = uint32_t(-1);
     Eigen::Vector3d position = Eigen::Vector3d::Constant(std::numeric_limits<double>::quiet_NaN());
     uint32_t region = kAnyRegion;
+    /// Further terms of the position, past its doubles: the point is position + sum of tail,
+    /// exactly -- a floating-point expansion, each term below the last place of the one before.
+    /// Empty for most points. A mapped point gets terms where doubles cannot say which point it
+    /// came from to VolumeMapOptions::source_accuracy (a point in a tet thinner than a unit in
+    /// the last place of its coordinates); `position` alone is still the point to within a
+    /// unit in the last place. A map given a point with terms starts from that point.
+    std::vector<Eigen::Vector3d> tail;
 };
 
 /// What building and using a volume map found.
@@ -40,6 +47,11 @@ struct VolumeMapStats
     std::map<std::string, size_t> failures;
     /// Patch pairs mapped on their real geometry, and on a fallback embedding.
     size_t real_pairs = 0, fallback_pairs = 0;
+    /// Pairs evaluated exactly: a patch off the doubles, a centre no double is, or a tet or cone
+    /// too thin for doubles (RadialPair::doubles).
+    size_t exact_pairs = 0;
+    /// Pairs on real geometry with no common centre: not the identity on the fixed faces' cones.
+    size_t two_centres = 0;
     /// Collapses mapped through the decomposition that splits chords.
     size_t decompositions = 0;
     /// Sides of collapses mapped by the exact atlas (VolumeMapOptions::collapse_atlas), and
@@ -66,6 +78,10 @@ struct VolumeMapStats
     /// does -- through a map that does not keep the surface, the point is in that region from
     /// then on; points whose op map failed.
     size_t region_changed = 0, through_failed = 0;
+    /// Points stored with further terms (VolumePoint::tail) so they map back to where they
+    /// came from (VolumeMapOptions::certify), the most terms one took, and points that still
+    /// did not come back to source_accuracy with the most terms allowed.
+    size_t tailed = 0, most_terms = 0, uncertified = 0;
     /// The operations' maps kept for later calls (VolumeMapOptions::cache_bytes), and about the
     /// bytes they take, now.
     size_t kept = 0, kept_bytes = 0;
@@ -92,6 +108,16 @@ struct VolumeMapOptions
     /// points of later calls, up to about this many bytes in all; past it, those used longest
     /// ago are dropped, to be built again if needed. 0 keeps none past the call that built it.
     size_t cache_bytes = size_t(256) << 20;
+    /// Every mapped point is stored precisely enough to say which point it came from, and that
+    /// is checked: the stored point (VolumePoint::position and tail) is mapped back and must
+    /// return to the point it started as, to within `source_accuracy` of the diagonal of the
+    /// operations' box; one that does not is stored with one more term, and checked again,
+    /// until it does (VolumeMapStats::tailed, uncertified). Mapping costs about twice as much.
+    /// Off: a mapped point is stored as its doubles alone.
+    bool certify = true;
+    /// What certify checks, as a fraction of the diagonal. An accuracy: it decides how
+    /// precisely points are stored, never where a point goes.
+    double source_accuracy = 0x1p-50;
 };
 
 /**
@@ -166,6 +192,18 @@ public:
 
 private:
     std::vector<VolumePoint> map(std::vector<VolumePoint> points, bool forward) const;
+    /// One pass of map(): the points mapped, and each moved point's place exactly (nothing for
+    /// one no operation moved), which map() then stores (and certifies). `count`: whether its
+    /// points' stats are added to the map's (not for certify's checks). `terms`: per point,
+    /// the doubles it is carried at through the operations (0: doubles, the default; k: exact
+    /// coordinates through each pair, rounded to k doubles), else 1 + its tail's size if it
+    /// has one.
+    std::vector<VolumePoint> map_once(
+        std::vector<VolumePoint> points,
+        bool forward,
+        std::vector<std::optional<history::ExactPoint>>& exact,
+        bool count = true,
+        const std::vector<size_t>* terms = nullptr) const;
     /// Operation k's map, from the cache or built; nothing if it cannot be built. The stats
     /// count each operation once, however often it is built.
     std::shared_ptr<const OpMap> op(size_t k) const;
