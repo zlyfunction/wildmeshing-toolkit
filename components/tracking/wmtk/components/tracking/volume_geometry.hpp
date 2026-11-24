@@ -44,6 +44,17 @@ QPoint q_combine(const std::array<wmtk::Rational, N>& w, const std::array<const 
 /// p's barycentric coordinates in the tet (a, b, c, d) exactly; nothing if the tet is flat.
 std::optional<std::array<wmtk::Rational, 4>>
 q_barycentric(const QPoint& p, const QPoint& a, const QPoint& b, const QPoint& c, const QPoint& d);
+/// A tet's frame for barycentric coordinates: a, and the covectors g_k = (e_i x e_j) / V
+/// (e = b - a, c - a, d - a), so a point's coordinates are three dot products, no division.
+struct QTetFrame
+{
+    QPoint a;
+    std::array<QPoint, 3> g;
+    bool flat = true;
+};
+QTetFrame q_frame(const QPoint& a, const QPoint& b, const QPoint& c, const QPoint& d);
+/// p's barycentric coordinates in the frame's tet, exactly (lambda_0 one minus the others).
+std::array<wmtk::Rational, 4> q_barycentric(const QTetFrame& f, const QPoint& p);
 
 /// p's coordinates in tet t of positions P (its corners exactly there), in doubles, where they
 /// are provably within 2^-51 of the exact ones for the point p is the rounding of (by at most

@@ -157,6 +157,8 @@ public:
     /// The parameter positions the map uses, exactly (parameter() is their rounding; the same
     /// numbers once optimized).
     const std::vector<QVec>& parameter_exact() const { return m_Uq; }
+    /// The physical positions exactly (with the chords' virtual vertices).
+    const std::vector<QVec>& physical_exact() const { return m_Xq; }
     /// The corners of f_k in order.
     const std::vector<Vid>& outline() const { return m_outline; }
 

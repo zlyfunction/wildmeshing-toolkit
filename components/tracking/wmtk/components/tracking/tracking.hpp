@@ -314,6 +314,15 @@ public:
         const std::vector<uint32_t>& regions = {}) const;
 
     const VolumeMap& map() const { return *m_map; }
+    /// Surfaces through the volume, exactly (VolumeMap::surfaces_to_output / surfaces_to_input).
+    VolumeSurfaceMesh surfaces_to_output(const VolumeSurfaceMesh& s, VolumeSurfaceStats* stats = nullptr) const
+    {
+        return m_map->surfaces_to_output(s, stats);
+    }
+    VolumeSurfaceMesh surfaces_to_input(const VolumeSurfaceMesh& s, VolumeSurfaceStats* stats = nullptr) const
+    {
+        return m_map->surfaces_to_input(s, stats);
+    }
     /// The meshes; they throw without them.
     const TetMeshData& input_mesh() const;
     const TetMeshData& output_mesh() const;

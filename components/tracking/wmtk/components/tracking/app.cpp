@@ -768,6 +768,10 @@ void run(nlohmann::json json_params, io::ComponentIO& component_io)
         map_volume_points(h, json_params, root);
         return;
     }
+    if (json_params["operation"] == "map_volume_surfaces") {
+        map_volume_surfaces(h, json_params, root);
+        return;
+    }
 
     timer.start();
     const SurfaceMap map(h, options_of(json_params));

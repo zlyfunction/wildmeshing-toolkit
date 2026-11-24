@@ -43,13 +43,46 @@ Q qdet(const QPoint& a, const QPoint& b, const QPoint& c, const QPoint& d)
     return x1 * (y2 * z3 - y3 * z2) - y1 * (x2 * z3 - x3 * z2) + z1 * (x2 * y3 - x3 * y2);
 }
 
+QTetFrame q_frame(const QPoint& a, const QPoint& b, const QPoint& c, const QPoint& d)
+{
+    QTetFrame f;
+    f.a = a;
+    QPoint e1, e2, e3;
+    for (int k = 0; k < 3; ++k) {
+        e1[k] = b[k] - a[k];
+        e2[k] = c[k] - a[k];
+        e3[k] = d[k] - a[k];
+    }
+    const auto cross = [](const QPoint& u, const QPoint& v) {
+        return QPoint{{u[1] * v[2] - u[2] * v[1], u[2] * v[0] - u[0] * v[2], u[0] * v[1] - u[1] * v[0]}};
+    };
+    const QPoint c23 = cross(e2, e3), c31 = cross(e3, e1), c12 = cross(e1, e2);
+    const Q V = e1[0] * c23[0] + e1[1] * c23[1] + e1[2] * c23[2];
+    if (V.get_sign() == 0) return f;
+    f.flat = false;
+    const std::array<const QPoint*, 3> cov = {{&c23, &c31, &c12}};
+    for (int i = 0; i < 3; ++i) {
+        for (int k = 0; k < 3; ++k) f.g[i][k] = (*cov[i])[k] / V;
+    }
+    return f;
+}
+
+std::array<Q, 4> q_barycentric(const QTetFrame& f, const QPoint& p)
+{
+    QPoint r;
+    for (int k = 0; k < 3; ++k) r[k] = p[k] - f.a[k];
+    std::array<Q, 4> l;
+    for (int i = 0; i < 3; ++i) l[i + 1] = r[0] * f.g[i][0] + r[1] * f.g[i][1] + r[2] * f.g[i][2];
+    l[0] = Q(1.) - l[1] - l[2] - l[3];
+    return l;
+}
+
 std::optional<std::array<Q, 4>>
 q_barycentric(const QPoint& p, const QPoint& a, const QPoint& b, const QPoint& c, const QPoint& d)
 {
-    const Q v = qdet(a, b, c, d);
-    if (v.get_sign() == 0) return std::nullopt;
-    return std::array<Q, 4>{
-        {qdet(p, b, c, d) / v, qdet(a, p, c, d) / v, qdet(a, b, p, d) / v, qdet(a, b, c, p) / v}};
+    const QTetFrame f = q_frame(a, b, c, d);
+    if (f.flat) return std::nullopt;
+    return q_barycentric(f, p);
 }
 
 int filtered_barycentric(

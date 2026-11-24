@@ -4,6 +4,7 @@
 // barycentric coordinates, since the tracked surface is no element of the output file.
 
 #include <wmtk/components/tetwild/tetwild.hpp>
+#include <wmtk/components/tracking/tests/volume_surface_checks.hpp>
 #include <wmtk/components/tracking/tracking.hpp>
 #include <wmtk/history/VolumeHistory.hpp>
 #include <wmtk/io/mesh_io.hpp>
@@ -598,6 +599,40 @@ TEST_CASE("tetwild-volume-coarse-round-trip", "[tetwild][tracking]" + release_on
     CHECK(stats.uncertified == 0);
     CHECK(off == 0);
     CHECK(worst < 1e-12);
+}
+
+TEST_CASE("tetwild-volume-surfaces-coarse", "[tetwild][tracking]" + release_only)
+{
+    // The coarse run's tets about 1e-17 of a regular tet thick: three orthogonal planes, one
+    // conforming arrangement, through them and back, exactly (VolumeMap::surfaces_to_output).
+    using namespace volume_surface_checks;
+    nlohmann::json options = small_volume_run();
+    options["input"] = "sphere";
+    options["length_rel"] = 0.3;
+    options["eps_rel"] = 0.02;
+    options["eps_simplify_rel"] = 0.01;
+    options["max_iterations"] = 1;
+    options["preserve_topology"] = true;
+    const auto [outputs, report] = tetwild::tetwild(options, {{"sphere", icosphere(1, 1)}});
+    const tracking::VolumeTracking t(
+        history::SurfaceHistory::from_bytes(report.at("history").get_binary()),
+        history::VolumeHistory::from_bytes(report.at("volume_history").get_binary()),
+        judge_options());
+    const MeshData& start = outputs.at("history_input");
+    const double lo = start.V.minCoeff(), hi = start.V.maxCoeff();
+    const double mid = (lo + hi) / 2, d = (hi - lo) / 8;
+    const std::vector<Plane> planes = {{0, mid + 0.3 * d}, {1, mid - 0.2 * d}, {2, mid + 0.1 * d}};
+    const auto in = planes_in_box(planes, lo, hi, true);
+    tracking::VolumeSurfaceStats st;
+    const auto out = t.surfaces_to_output(in, &st);
+    const auto c = check_surface(t.map(), in, out, planes, lo, hi);
+    require_clean(c, st);
+    CHECK(c.seam_edges > 0);
+    CHECK(st.ops_touched > 0);
+    tracking::VolumeSurfaceStats sb;
+    const auto back = t.surfaces_to_input(out, &sb);
+    CHECK(sb.ops_failed == 0);
+    CHECK(round_trip_off(back, planes) < 1e-13);
 }
 
 TEST_CASE("tetwild-volume-round-trip-culprit", "[.tetwild-culprit]")

@@ -6,6 +6,7 @@
 
 #include <Eigen/Core>
 
+#include <array>
 #include <limits>
 #include <map>
 #include <memory>
@@ -33,6 +34,43 @@ struct VolumePoint
     /// the last place of its coordinates); `position` alone is still the point to within a
     /// unit in the last place. A map given a point with terms starts from that point.
     std::vector<Eigen::Vector3d> tail;
+};
+
+/// Surfaces in a tet mesh's volume -- planes, sheets meeting along curves, the boundaries of
+/// organs or materials -- as triangles, each of a sheet, its vertices shared where the
+/// triangles meet. A triangle's region is the region it lies in (VolumePoint::region), or
+/// kAnyRegion: those of the tets it is in, found as it goes. Vertices may carry further terms
+/// (VolumePoint::tail); their regions are not used.
+struct VolumeSurfaceMesh
+{
+    struct Triangle
+    {
+        std::array<uint32_t, 3> v = {{0, 0, 0}};
+        uint32_t sheet = 0;
+        uint32_t region = VolumePoint::kAnyRegion;
+    };
+    std::vector<VolumePoint> vertices;
+    std::vector<Triangle> triangles;
+};
+
+/// What mapping surfaces found.
+struct VolumeSurfaceStats
+{
+    size_t vertices_in = 0, triangles_in = 0, vertices_out = 0, triangles_out = 0;
+    /// Convex polygons before the output's triangulation, and those with more than three corners.
+    size_t polygons_out = 0, polygons_out_large = 0;
+    /// Operations whose tets a polygon met, and polygon pieces mapped through them.
+    size_t ops_touched = 0, pieces_mapped = 0;
+    /// Operations whose map has no polygon map (no map at all, or a pair of a kind it does not
+    /// cut: the atlas), whose polygons were left where they were; and vertices two pieces of one
+    /// operation placed apart (none, for a map that is one function).
+    size_t ops_failed = 0, inconsistent_vertices = 0;
+    /// Vertices put into an edge of a polygon that did not have them (a neighbour's cut), so no
+    /// polygon has a corner inside another's edge.
+    size_t inserted_on_edges = 0;
+    /// Output vertices stored with further terms.
+    size_t tailed = 0;
+    double seconds = 0;
 };
 
 /// What building and using a volume map found.
@@ -154,6 +192,23 @@ public:
     /// Points of the last state, mapped onto the first.
     std::vector<VolumePoint> to_input(std::vector<VolumePoint> points) const;
 
+    /// Surfaces of the first state mapped onto the last, exactly: each operation's map is
+    /// piecewise affine -- on its tets, the cones from a radial pair's centre over its faces
+    /// and over the pieces of the surface map's cells on a face it maps by them, a split's
+    /// pieces, its tets after -- and the surfaces are cut, as convex planar polygons, into those
+    /// pieces in exact arithmetic and mapped by mapping their corners with the exact point map.
+    /// So every point of the output is the image of the point it came from, as to_output()
+    /// takes it to rounding; pieces sharing an edge share its vertices (a vertex one cuts
+    /// into a shared edge goes into every polygon on it); ties -- a polygon in a cutting plane
+    /// -- go one way for all planes. A vertex an operation moved is rounded in its tet's
+    /// barycentric coordinates to 3 doubles each, never in space, so it stays on the faces it
+    /// is on. Polygons with more than three corners are triangulated at the end, from their
+    /// centroid. An operation the polygon map cannot take (an atlas pair) leaves its polygons
+    /// where they are (VolumeSurfaceStats::ops_failed).
+    VolumeSurfaceMesh surfaces_to_output(const VolumeSurfaceMesh& s, VolumeSurfaceStats* stats = nullptr) const;
+    /// Surfaces of the last state mapped onto the first, the same way.
+    VolumeSurfaceMesh surfaces_to_input(const VolumeSurfaceMesh& s, VolumeSurfaceStats* stats = nullptr) const;
+
     const history::VolumeHistory& history() const { return m_volume; }
     /// The region of a tag set, if the history has it.
     std::optional<uint32_t> region_of(std::vector<int64_t> tags) const;
@@ -192,6 +247,7 @@ public:
 
 private:
     std::vector<VolumePoint> map(std::vector<VolumePoint> points, bool forward) const;
+    VolumeSurfaceMesh map_surfaces(const VolumeSurfaceMesh& s, bool forward, VolumeSurfaceStats* stats) const;
     /// One pass of map(): the points mapped, and each moved point's place exactly (nothing for
     /// one no operation moved), which map() then stores (and certifies). `count`: whether its
     /// points' stats are added to the map's (not for certify's checks). `terms`: per point,

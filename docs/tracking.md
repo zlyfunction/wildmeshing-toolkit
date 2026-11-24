@@ -826,6 +826,38 @@ the one it ends at.
     `fallback` lowers conformal p99 a little on two (1.73 to 1.26, 2.28 to 1.49) and leaves the
     others; `first` maps more distortedly than the real-geometry radial maps (p99 4.5 to 115
     against 1.1 to 25), so neither is the default.
+  - **Surfaces** (`VolumeMap::surfaces_to_output` / `surfaces_to_input`, `VolumeTracking`'s
+    the same, the app's `map_volume_surfaces`; `VolumeSurfaceMesh`: vertices as `VolumePoint`s
+    with their further terms, triangles each of a sheet and a region). Planes, sheets meeting
+    along curves, the boundaries of organs or materials go through the volume exactly. Each
+    operation's map is piecewise affine -- on its tets; on a radial pair's cones from its centre
+    over its faces and over the pieces of the surface map's cells on a face it maps by them (the
+    cells' corners taken exactly as summing to one, `canonical_corner`, so the cell maps are
+    affine, no division); on a split's pieces (where one of the split simplex's corners has the
+    least coordinate); on an atlas pair's tets meeting the preimages of its tets on the other
+    side; on the tets after -- and the surfaces are cut, as convex planar polygons, into those
+    pieces in exact arithmetic (Sutherland-Hodgman on exact signs, a double filter first; a
+    polygon lying in a cutting plane goes to the side one infinitesimal shift of it does, the
+    same shift for every plane), and mapped by mapping their corners with the exact point map.
+    So every point of the output is the image of the point it came from, as `to_output` takes
+    it. Only what moves is cut: where the operation's radial pairs are on the history's own
+    positions with one centre (the identity on the cones over the faces they keep), a polygon
+    meeting none of the moving cones is left whole. Watertight: vertices of one
+    exact point are one vertex (by an exact hash), and a vertex that lands inside an edge of
+    another polygon -- a neighbour's cut on a shared edge, a seam between sheets -- goes into
+    that edge, exactly, so no polygon has a corner inside another's edge. Bounded: a vertex an
+    operation made or moved whose rationals grow past 16 limbs is rounded in its tet's
+    barycentric coordinates (4 doubles each, in a canonical order: the same in every tet it is
+    in, a zero kept zero, so it stays on the faces it is on), never an untouched one; a polygon
+    of more than three corners holding a rounded vertex is cut into triangles, so every polygon
+    stays exactly planar. Output: polygons triangulated on their corners alone
+    (`triangulate_convex`: no Steiner vertex, no flat triangle, no corner inside a diagonal).
+    `VolumeSurfaceStats`: polygons and triangles out, operations touched, pieces mapped,
+    operations whose map has no polygon map, vertices two pieces placed apart (none), vertices
+    put into edges. Cost: the output's complexity is the image's -- a plane is bent once per
+    affine piece of each operation it crosses -- so a plane through tetwild's 217019 (3,357
+    operations) is about 76,000 polygons after 1,000 of them; merging coplanar pieces an
+    operation left unmoved back together is not done yet.
   - **Lazily, and kept.** An operation's map is built when points first go through it, and
     kept for later calls up to `VolumeMapOptions::cache_bytes` (256 MB; 0 keeps none). The
     points are found in an operation's tets through a grid over the operations' boxes. On

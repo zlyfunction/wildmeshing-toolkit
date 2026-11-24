@@ -29,6 +29,20 @@ nlohmann::json volume_info(
     const VolumeMapOptions& options = {});
 /// The map options of the tracking app's json: collapse_atlas.
 VolumeMapOptions volume_map_options(const nlohmann::json& json_params);
+/// A surface mesh in a volume, exactly: `v x y z [x y z]...` per vertex (its doubles, then its
+/// further terms, VolumePoint::tail), `f a b c sheet [region]` per triangle (vertices from 0,
+/// region -1 or none: any). Comments after '#'.
+VolumeSurfaceMesh read_volume_surface(const std::string& path);
+/// Writes it so (every term, 17 digits); a path ending in .obj: an OBJ of the doubles, a group
+/// per sheet.
+void write_volume_surface(const VolumeSurfaceMesh& s, const std::string& path);
+/// The tracking app's `map_volume_surfaces` (file route only): maps the surfaces of the file
+/// `points` (read_volume_surface) to the output or back, writes them to `output_points`, and
+/// the stats to `output_points`.json.
+void map_volume_surfaces(
+    const history::SurfaceHistory& h,
+    const nlohmann::json& json_params,
+    const std::filesystem::path& root);
 /// The tracking app's `map_volume` (file route only): maps the points of the file `points`.
 void map_volume_points(
     const history::SurfaceHistory& h,

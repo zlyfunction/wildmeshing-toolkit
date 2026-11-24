@@ -4,6 +4,7 @@
 
 #include <wmtk/components/simwild/simwild.hpp>
 #include <wmtk/components/tracking/VolumeMap.hpp>
+#include <wmtk/components/tracking/tests/volume_surface_checks.hpp>
 #include <wmtk/components/tracking/tracking.hpp>
 #include <wmtk/components/tracking/volume_geometry.hpp>
 #include <wmtk/components/tracking/volume_io.hpp>
@@ -515,6 +516,35 @@ TEST_CASE("tracking-example-simwild-volume", "[simwild][tracking]" + release_onl
     // before a ray grazing a sliver's face magnified 6e5 times.)
     CHECK(tracking.map().stats().uncertified == 0);
     CHECK(round_trip < 1e-12);
+    {
+        // Three orthogonal planes, one conforming arrangement, through the two spheres' regions
+        // and back, exactly (VolumeMap::surfaces_to_output).
+        using namespace volume_surface_checks;
+        double lo = std::numeric_limits<double>::infinity(), hi = -lo;
+        for (const auto& x : in.vertices) {
+            lo = std::min(lo, x.minCoeff());
+            hi = std::max(hi, x.maxCoeff());
+        }
+        const std::vector<Plane> planes = {{0, 0.37}, {1, -0.21}, {2, 0.13}};
+        const auto sin = planes_in_box(planes, lo, hi, true);
+        // the same files, its points certified finely enough to judge exact images
+        const tracking::VolumeTracking judge = tracking::VolumeTracking::load(
+            output.string() + ".wmtkhist",
+            output.string() + ".wmtkvol",
+            output.string() + "_history_input.msh",
+            output.string() + ".msh",
+            judge_options());
+        tracking::VolumeSurfaceStats st;
+        const auto sout = judge.surfaces_to_output(sin, &st);
+        const auto c = check_surface(judge.map(), sin, sout, planes, lo, hi);
+        require_clean(c, st);
+        CHECK(c.seam_edges > 0);
+        CHECK(st.ops_touched > 0);
+        tracking::VolumeSurfaceStats sb;
+        const auto sback = judge.surfaces_to_input(sout, &sb);
+        CHECK(sb.ops_failed == 0);
+        CHECK(round_trip_off(sback, planes) < 1e-13);
+    }
     // A round trip the identity passes too: the points that move keep their orientation.
     const auto [moving, kept_orientation] = orientation_kept(tracking, pts);
     CHECK(moving > 0);

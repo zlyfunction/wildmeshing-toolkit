@@ -10,6 +10,7 @@
 #include <Eigen/Dense>
 
 #include <algorithm>
+#include <chrono>
 #include <cstring>
 #include <functional>
 #include <iterator>
@@ -21,6 +22,7 @@
 #include <sstream>
 #include <stdexcept>
 #include <unordered_map>
+#include <unordered_set>
 
 namespace wmtk::components::tracking {
 
@@ -48,6 +50,9 @@ struct CapFn
 {
     std::function<FacePoint(const Tri&, const Eigen::Vector3d&, bool forward)> d;
     std::function<QFacePoint(const Tri&, const QW&, bool forward)> q;
+    /// The pieces of a face (convex polygons in its coordinates, covering it) on which `q` is
+    /// affine; none: the whole face.
+    std::function<std::vector<std::vector<QW>>(const Tri&, bool forward)> cells;
     CapFn() = default;
     template <
         typename F,
@@ -65,6 +70,10 @@ struct Rename
 {
     std::function<FacePoint(const Tri&, const Eigen::Vector3d&)> d;
     std::function<QFacePoint(const Tri&, const QW&)> q;
+    /// Where the renaming of a face is piecewise (a split face's coordinates going to the piece
+    /// of the corner nearest the opposite): the positions in the face of the corners it chooses
+    /// among, in the order it breaks ties by; empty where it is affine.
+    std::function<std::vector<int>(const Tri&)> chooses;
     Rename() = default;
     Rename(std::nullptr_t) {}
     explicit operator bool() const { return bool(d); }
@@ -346,6 +355,24 @@ struct EditGeometry
             const double m = 2 * slack + 1e-12 * ((hi - lo).maxCoeff() + hi.cwiseAbs().maxCoeff() +
                                                   lo.cwiseAbs().maxCoeff());
             if (((p.array() < lo.array() - m) || (p.array() > hi.array() + m)).any()) continue;
+            if (!exact) {
+                const double M = std::max(
+                    {1.0, p.cwiseAbs().maxCoeff(), lo.cwiseAbs().maxCoeff(), hi.cwiseAbs().maxCoeff()});
+                bool d_in = true;
+                for (int c = 0; c < 4 && d_in; ++c) {
+                    const Eigen::Vector3d &o = P[t[c]], &u = P[t[(c + 1) % 4]],
+                                          &v = P[t[(c + 2) % 4]], &w = P[t[(c + 3) % 4]];
+                    const Eigen::Vector3d nv = (v - u).cross(w - u);
+                    const double vol_d = (o - u).dot(nv);
+                    const double nvn = nv.norm();
+                    if (std::abs(vol_d) <= 1e-100 || nvn <= 1e-150) continue;
+                    const double sgn_v = vol_d > 0.0 ? 1.0 : -1.0;
+                    const double bound =
+                        (slack + 64.0 * std::numeric_limits<double>::epsilon() * M) * nvn + 1e-280;
+                    if (sgn_v * (p - u).dot(nv) < -bound) d_in = false;
+                }
+                if (!d_in) continue;
+            }
             const Rat V = exact_det(Q[t[0]], Q[t[1]], Q[t[2]], Q[t[3]]);
             if (V.get_sign() == 0) continue;
             auto l = q_barycentric(pq, Q[t[0]], Q[t[1]], Q[t[2]], Q[t[3]]);
@@ -507,6 +534,312 @@ struct EditGeometry
     }
 };
 
+// ------------------------------------------------------------------ surfaces: exact clipping
+// Surfaces go through an operation as convex planar polygons cut, exactly, into the pieces on
+// which each local map is affine, their vertices mapped by the exact point map.
+
+/// A hash of an exact point, from its rationals' limbs.
+struct QPointHash
+{
+    size_t operator()(const QPoint& x) const
+    {
+        size_t h = 1469598103934665603ull;
+        const auto mix = [&h](const mpz_srcptr z) {
+            h = (h ^ size_t(mpz_sgn(z) + 1)) * 1099511628211ull;
+            for (size_t i = 0; i < mpz_size(z); ++i) h = (h ^ size_t(mpz_getlimbn(z, i))) * 1099511628211ull;
+        };
+        for (const auto& c : x) {
+            mix(mpq_numref(c.value));
+            mix(mpq_denref(c.value));
+        }
+        return h;
+    }
+};
+struct QPointEq
+{
+    bool operator()(const QPoint& a, const QPoint& b) const
+    {
+        return a[0] == b[0] && a[1] == b[1] && a[2] == b[2];
+    }
+};
+
+/// A vertex of a polygon piece: its id, its exact coordinates in the piece's tet (in the tet's
+/// vertex order), and its exact position in the space being cut.
+struct PieceVertex
+{
+    uint32_t id = 0;
+    QBary b;
+    QPoint x;
+};
+/// A convex planar polygon in one tet, of an operation's or a pair's naming; `poly` names the
+/// polygon it is a piece of.
+struct Piece
+{
+    Tet t;
+    std::vector<PieceVertex> v;
+    uint32_t poly = 0;
+};
+
+/// What the pairs share while they cut and map an operation's pieces: fresh vertex ids, and per
+/// space (a pair's side, the operation's before and after) the id of each exact point, so a
+/// point reached twice -- on an edge two pieces share -- is one vertex.
+struct PieceContext
+{
+    uint32_t next_id = 0;
+    std::map<std::pair<const void*, int>, std::unordered_map<QPoint, uint32_t, QPointHash, QPointEq>> ids;
+    struct BarySupportEq
+    {
+        bool operator()(
+            const std::vector<std::pair<Vid, Rat>>& a,
+            const std::vector<std::pair<Vid, Rat>>& b) const
+        {
+            return a == b;
+        }
+    };
+    struct BarySupportHash
+    {
+        size_t operator()(const std::vector<std::pair<Vid, Rat>>& s) const
+        {
+            size_t h = 1469598103934665603ull;
+            const auto mix = [&h](const mpz_srcptr z) {
+                h = (h ^ size_t(mpz_sgn(z) + 1)) * 1099511628211ull;
+                for (size_t i = 0; i < mpz_size(z); ++i)
+                    h = (h ^ size_t(mpz_getlimbn(z, i))) * 1099511628211ull;
+            };
+            for (const auto& [v, r] : s) {
+                h = (h ^ size_t(v + 1)) * 1099511628211ull;
+                mix(mpq_numref(r.value));
+                mix(mpq_denref(r.value));
+            }
+            return h;
+        }
+    };
+    std::map<
+        std::pair<const void*, int>,
+        std::unordered_map<std::vector<std::pair<Vid, Rat>>, uint32_t, BarySupportHash, BarySupportEq>>
+        bary_ids;
+    uint32_t id_of(const void* space, const int side, const QPoint& x)
+    {
+        auto& m = ids[{space, side}];
+        const auto it = m.find(x);
+        if (it != m.end()) return it->second;
+        const uint32_t id = next_id++;
+        m.emplace(x, id);
+        return id;
+    }
+    uint32_t id_of_bary(const void* space, const int side, const Tet& t, const QBary& b)
+    {
+        std::vector<std::pair<Vid, Rat>> sup;
+        sup.reserve(4);
+        for (int c = 0; c < 4; ++c) {
+            if (b[c].get_sign() != 0) sup.emplace_back(t[c], b[c]);
+        }
+        std::sort(sup.begin(), sup.end(), [](const auto& x, const auto& y) { return x.first < y.first; });
+        auto& m = bary_ids[{space, side}];
+        const auto it = m.find(sup);
+        if (it != m.end()) return it->second;
+        const uint32_t id = next_id++;
+        m.emplace(std::move(sup), id);
+        return id;
+    }
+    void seed(const void* space, const int side, const QPoint& x, const uint32_t id)
+    {
+        ids[{space, side}].emplace(x, id);
+    }
+};
+
+/// Fast error-bounded double filter for sign of qdet(a, b, c, d), accounting for 0.5-ulp rounding
+/// of to_d() on each input point; falls back to exact qdet when within the rounding bound.
+int exact_det_sign(const QPoint& a, const QPoint& b, const QPoint& c, const QPoint& d)
+{
+    constexpr double eps = std::numeric_limits<double>::epsilon();
+    const Eigen::Vector3d ad = to_d(a), bd = to_d(b), cd = to_d(c), dd = to_d(d);
+    const Eigen::Vector3d e1 = bd - ad, e2 = cd - ad, e3 = dd - ad;
+    const double det = e1.dot(e2.cross(e3));
+    const double e1n = e1.norm(), e2n = e2.norm(), e3n = e3.norm();
+    const double M = std::max(
+        {ad.cwiseAbs().maxCoeff(),
+         bd.cwiseAbs().maxCoeff(),
+         cd.cwiseAbs().maxCoeff(),
+         dd.cwiseAbs().maxCoeff()});
+    const double err =
+        24 * eps * (e1n * e2n * e3n + M * (e1n * e2n + e2n * e3n + e3n * e1n)) + 1e-290;
+    if (det > err) return 1;
+    if (det < -err) return -1;
+    return qdet(a, b, c, d).get_sign();
+}
+
+/// The generic direction ties are broken by: a polygon lying in a cutting plane is taken to the
+/// side it would be on moved by an infinitesimal step along it -- one step for every plane, so
+/// the choices agree (a piece goes to exactly one of two cells sharing the plane).
+const QPoint& tie_direction(const int which)
+{
+    static const QPoint d0 = {{Rat(1.), Rat(0.5078125), Rat(0.2504882812500)}};
+    static const QPoint d1 = {{Rat(0.3330078125), Rat(1.), Rat(0.7001953125)}};
+    return which == 0 ? d0 : d1;
+}
+
+/// The part of polygon p where val >= 0 (val: a function affine on p, its values at p's
+/// vertices): Sutherland-Hodgman on exact signs, a vertex on the line kept. All of p on the
+/// line: all of it if tie > 0, none else. A vertex on a crossing edge is interpolated (b and x)
+/// and named by `name`. Empty if nothing of positive area is left.
+std::vector<PieceVertex> clip_half(
+    const std::vector<PieceVertex>& p,
+    const std::vector<Rat>& val,
+    const int tie,
+    const std::function<uint32_t(const PieceVertex&)>& name)
+{
+    const size_t n = p.size();
+    bool pos = false, neg = false;
+    for (const Rat& v : val) {
+        pos = pos || v.get_sign() > 0;
+        neg = neg || v.get_sign() < 0;
+    }
+    if (!pos && !neg) return tie > 0 ? p : std::vector<PieceVertex>{};
+    if (!neg) return p;
+    if (!pos) return {};
+    std::vector<PieceVertex> out;
+    for (size_t i = 0; i < n; ++i) {
+        const size_t j = (i + 1) % n;
+        const int si = val[i].get_sign(), sj = val[j].get_sign();
+        if (si >= 0) out.push_back(p[i]);
+        if ((si > 0 && sj < 0) || (si < 0 && sj > 0)) {
+            const Rat tau = val[i] / (val[i] - val[j]);
+            PieceVertex v;
+            for (int c = 0; c < 4; ++c) v.b[c] = p[i].b[c] + tau * (p[j].b[c] - p[i].b[c]);
+            for (int c = 0; c < 3; ++c) v.x[c] = p[i].x[c] + tau * (p[j].x[c] - p[i].x[c]);
+            v.id = name(v);
+            out.push_back(std::move(v));
+        }
+    }
+    if (out.size() < 3) return {};
+    return out;
+}
+
+/// clip_half() by the half-space of points x with sgn * det(a, b, c, x) >= 0, ties broken by
+/// tie_direction(). Uses a double orient3d filter first to skip non-crossing polygons without GMP.
+std::vector<PieceVertex> clip_plane(
+    const std::vector<PieceVertex>& p,
+    const QPoint& a,
+    const QPoint& b,
+    const QPoint& c,
+    const int sgn,
+    const std::function<uint32_t(const PieceVertex&)>& name)
+{
+    if (p.empty()) return p;
+    // each vertex's side by doubles where their bound tells it, exactly where not; the exact
+    // values only there and at the ends of the edges that cross
+    constexpr double eps = std::numeric_limits<double>::epsilon();
+    const Eigen::Vector3d ad = to_d(a), bd = to_d(b), cd = to_d(c);
+    const Eigen::Vector3d e1 = bd - ad, e2 = cd - ad, nrm = e1.cross(e2);
+    const double e1n = e1.norm(), e2n = e2.norm(), e12 = e1n * e2n;
+    const double Mabc =
+        std::max({ad.cwiseAbs().maxCoeff(), bd.cwiseAbs().maxCoeff(), cd.cwiseAbs().maxCoeff()});
+    const size_t n = p.size();
+    std::vector<int> side(n, 0);
+    std::vector<std::optional<Rat>> val(n);
+    const auto exact = [&](const size_t i) -> const Rat& {
+        if (!val[i]) {
+            Rat d = qdet(a, b, c, p[i].x);
+            if (sgn < 0) d = -d;
+            val[i] = std::move(d);
+        }
+        return *val[i];
+    };
+    bool pos = false, neg = false;
+    for (size_t i = 0; i < n; ++i) {
+        const Eigen::Vector3d xd = to_d(p[i].x);
+        const Eigen::Vector3d e3 = xd - ad;
+        const double e3n = e3.norm();
+        const double M = std::max(Mabc, xd.cwiseAbs().maxCoeff());
+        const double err = 24 * eps * (e12 * e3n + M * (e12 + e2n * e3n + e3n * e1n)) + 1e-290;
+        const double d = sgn * e3.dot(nrm);
+        side[i] = d > err ? 1 : (d < -err ? -1 : exact(i).get_sign());
+        pos = pos || side[i] > 0;
+        neg = neg || side[i] < 0;
+    }
+    if (!pos && !neg) {
+        // all of p in the plane: the tie direction's side
+        const QPoint z = {{Rat(0.), Rat(0.), Rat(0.)}};
+        for (int w = 0; w < 2; ++w) {
+            const int t = (qdet(a, b, c, tie_direction(w)) - qdet(a, b, c, z)).get_sign() * sgn;
+            if (t != 0) return t > 0 ? p : std::vector<PieceVertex>{};
+        }
+        return p;
+    }
+    if (!neg) return p;
+    if (!pos) return {};
+    std::vector<PieceVertex> out;
+    for (size_t i = 0; i < n; ++i) {
+        const size_t j = (i + 1) % n;
+        if (side[i] >= 0) out.push_back(p[i]);
+        if ((side[i] > 0 && side[j] < 0) || (side[i] < 0 && side[j] > 0)) {
+            const Rat& vi = exact(i);
+            const Rat& vj = exact(j);
+            const Rat tau = vi / (vi - vj);
+            PieceVertex v;
+            for (int c2 = 0; c2 < 4; ++c2) v.b[c2] = p[i].b[c2] + tau * (p[j].b[c2] - p[i].b[c2]);
+            for (int c2 = 0; c2 < 3; ++c2) v.x[c2] = p[i].x[c2] + tau * (p[j].x[c2] - p[i].x[c2]);
+            v.id = name(v);
+            out.push_back(std::move(v));
+        }
+    }
+    if (out.size() < 3) return {};
+    return out;
+}
+
+/// The part of p in the closed tet (a, b, c, d) (either way round), ties broken as clip_plane.
+std::vector<PieceVertex> clip_tet(
+    std::vector<PieceVertex> p,
+    const std::array<const QPoint*, 4>& q,
+    const std::function<uint32_t(const PieceVertex&)>& name)
+{
+    const int o = exact_det_sign(*q[0], *q[1], *q[2], *q[3]);
+    if (o == 0) return {};
+    for (int k = 0; k < 4 && !p.empty(); ++k) {
+        // the face opposite corner k, oriented so corner k is on its positive side
+        std::array<const QPoint*, 4> w = q;
+        const QPoint* corner = w[k];
+        std::array<const QPoint*, 3> f;
+        int m = 0;
+        for (int c = 0; c < 4; ++c) {
+            if (c != k) f[m++] = w[c];
+        }
+        const int s = exact_det_sign(*f[0], *f[1], *f[2], *corner);
+        p = clip_plane(p, *f[0], *f[1], *f[2], s, name);
+    }
+    return p;
+}
+
+/// The bounding box of a polygon's vertices' roundings.
+std::pair<Eigen::Vector3d, Eigen::Vector3d> box_of(const std::vector<PieceVertex>& p)
+{
+    Eigen::Vector3d lo = Eigen::Vector3d::Constant(std::numeric_limits<double>::infinity()), hi = -lo;
+    for (const auto& v : p) {
+        const Eigen::Vector3d d = to_d(v.x);
+        lo = lo.cwiseMin(d);
+        hi = hi.cwiseMax(d);
+    }
+    return {lo, hi};
+}
+
+bool boxes_meet(
+    const std::pair<Eigen::Vector3d, Eigen::Vector3d>& a,
+    const std::pair<Eigen::Vector3d, Eigen::Vector3d>& b)
+{
+    // padded by a rounding of the coordinates: a filter only
+    const double pad = std::ldexp(
+        std::max({a.first.cwiseAbs().maxCoeff(), a.second.cwiseAbs().maxCoeff(),
+                  b.first.cwiseAbs().maxCoeff(), b.second.cwiseAbs().maxCoeff()}),
+        -40);
+    return !((a.second.array() < b.first.array() - pad).any() ||
+             (b.second.array() < a.first.array() - pad).any());
+}
+
+std::vector<std::array<uint32_t, 3>> triangulate_convex(
+    std::vector<uint32_t> v,
+    const std::vector<QPoint>& pos);
+
 } // namespace
 
 /// The tracked faces among an operation's tets, before and after it: per face (sorted local
@@ -556,6 +889,17 @@ struct VolumeMap::OpMap
             map(t, d, forward);
             b = bary_q(d);
             round_bary(b, terms);
+        }
+        /// For surfaces: pieces in tets this pair has, cut into the pieces on which it is affine
+        /// and mapped -- each a convex polygon in a tet of its other side, its vertices mapped by
+        /// the exact point map (map_q), so the pieces and the points agree. A vertex keeps its id
+        /// as it moves; a vertex a cut makes gets one from `ctx`.
+        virtual void map_pieces(std::vector<Piece>& pieces, bool forward, PieceContext& ctx) const
+        {
+            (void)pieces;
+            (void)forward;
+            (void)ctx;
+            throw Fail("surfaces: no polygon map for a pair of kind " + kind);
         }
         /// About the memory it holds, in bytes.
         virtual size_t bytes() const = 0;
@@ -709,30 +1053,40 @@ struct RadialPair : Pair
         const StarPatch& S1 = forward ? *Sb : *Sa;
         const StarPatch& S2 = forward ? *Sa : *Sb;
         const Tet& tt = S1.tets()[*S1.index_of(t)];
+        if (doubles && QPointEq()(S1.exact_centre(), S2.exact_centre()) &&
+            S2.index_of(tt).has_value() &&
+            S1.positions()[tt[0]] == S2.positions()[tt[0]] &&
+            S1.positions()[tt[1]] == S2.positions()[tt[1]] &&
+            S1.positions()[tt[2]] == S2.positions()[tt[2]] &&
+            S1.positions()[tt[3]] == S2.positions()[tt[3]]) {
+            Eigen::Vector3d Xd = Eigen::Vector3d::Zero();
+            for (int k = 0; k < 4; ++k) {
+                Xd += std::max(0.0, b[index_in(t, tt[k])].to_double()) * S1.positions()[tt[k]];
+            }
+            const double scale =
+                std::max({1.0, Xd.cwiseAbs().maxCoeff(), S1.centre().cwiseAbs().maxCoeff()});
+            if ((Xd - S1.centre()).norm() > 1e-3 * scale) {
+                double exit_min = 0;
+                const StarPatch::Exit ex = S1.exit(Xd, &exit_min);
+                if (exit_min > 1e-2) {
+                    const Tri& f = S1.faces()[ex.face];
+                    if (fixed.count(f) &&
+                        S1.positions()[f[0]] == S2.positions()[f[0]] &&
+                        S1.positions()[f[1]] == S2.positions()[f[1]] &&
+                        S1.positions()[f[2]] == S2.positions()[f[2]]) {
+                        round_bary(b, terms);
+                        return;
+                    }
+                }
+            }
+        }
         exact_core(S1, S2, tt, t, b, forward);
         round_bary(b, terms);
     }
-    /// The radial map exactly: (t, b), b exact in t's order, to the tet of S2 holding the image
-    /// and its exact coordinates; across the cap by the cap map's exact form where it has one.
-    void exact_core(
-        const StarPatch& S1,
-        const StarPatch& S2,
-        const Tet& tt,
-        Tet& t,
-        QBary& b,
-        const bool forward) const
+    /// X (in S1's space, in the patch) through the radial map, exactly: its image in S2's space.
+    QPoint image_of(const StarPatch& S1, const StarPatch& S2, const QPoint& X, const bool forward) const
     {
         using Q = wmtk::Rational;
-        std::array<Q, 4> w;
-        std::array<QPoint, 4> corners;
-        std::array<const QPoint*, 4> cp;
-        for (int k = 0; k < 4; ++k) {
-            w[k] = b[index_in(t, tt[k])];
-            if (w[k].get_sign() < 0) w[k] = Q(0.);
-            corners[k] = S1.exact(tt[k]);
-            cp[k] = &corners[k];
-        }
-        const QPoint X = q_combine(w, cp);
         StarPatch::ExactExit ex;
         try {
             ex = S1.exit(X);
@@ -767,6 +1121,310 @@ struct RadialPair : Pair
         const QPoint& s2 = S2.exact_centre();
         QPoint Y;
         for (int d = 0; d < 3; ++d) Y[d] = s2[d] + ex.t * (q[d] - s2[d]);
+        return Y;
+    }
+    void map_pieces(std::vector<Piece>& pieces, const bool forward, PieceContext& ctx) const override
+    {
+        const StarPatch& S1 = forward ? *Sb : *Sa;
+        const StarPatch& S2 = forward ? *Sa : *Sb;
+        const int side1 = forward ? 0 : 1, side2 = 1 - side1;
+        const auto name1 = [&](const PieceVertex& v) { return ctx.id_of(this, side1, v.x); };
+        const auto name2 = [&](const PieceVertex& v) { return ctx.id_of(this, side2 + 2, v.x); };
+        // per boundary face of S1, the pieces of it the map is affine on (the cap's cells on a
+        // face that is not fixed), lifted to S1's space; the cones from the centre over them
+        const QPoint& s1 = S1.exact_centre();
+        const bool same_centre = QPointEq()(s1, S2.exact_centre());
+        struct Cell
+        {
+            std::vector<QPoint> P; // the polygon on the face, in S1's space
+            std::vector<int> sg;
+            std::pair<Eigen::Vector3d, Eigen::Vector3d> box;
+            bool identity = false;
+        };
+        // the cone over a polygon on face f (its corners in f's coordinates)
+        const auto make_cell = [&](const std::array<QPoint, 3>& corner, const std::vector<QW>& poly, const bool identity) {
+            Cell c;
+            c.identity = identity;
+            QPoint mid = {{Rat(0.), Rat(0.), Rat(0.)}};
+            for (const QW& w : poly) {
+                QPoint x = {{Rat(0.), Rat(0.), Rat(0.)}};
+                for (int i = 0; i < 3; ++i) {
+                    for (int d = 0; d < 3; ++d) x[d] = x[d] + w[i] * corner[i][d];
+                }
+                for (int d = 0; d < 3; ++d) mid[d] = mid[d] + x[d];
+                c.P.push_back(std::move(x));
+            }
+            const Rat n(double(poly.size()));
+            for (int d = 0; d < 3; ++d) mid[d] = mid[d] / n;
+            QPoint inside;
+            for (int d = 0; d < 3; ++d) inside[d] = (s1[d] + mid[d]) * Rat(0.5);
+            c.sg.resize(c.P.size(), 0);
+            for (size_t i = 0; i < c.P.size(); ++i) {
+                c.sg[i] = exact_det_sign(s1, c.P[i], c.P[(i + 1) % c.P.size()], inside);
+            }
+            std::vector<PieceVertex> pv;
+            pv.reserve(c.P.size() + 1);
+            for (const auto& x : c.P) pv.push_back(PieceVertex{0, QBary{}, x});
+            pv.push_back(PieceVertex{0, QBary{}, s1});
+            c.box = box_of(pv);
+            return c;
+        };
+        // per boundary face: the cone over it, and -- built only when a piece meets that cone --
+        // the cones over the cap's cells on it, where the map is affine
+        struct FaceCone
+        {
+            Tri f;
+            std::array<QPoint, 3> corner;
+            Cell whole;
+            bool split = false; // the cap's cells are needed (a face that is not fixed)
+            bool built = false;
+            std::vector<Cell> parts;
+        };
+        std::vector<FaceCone> faces;
+        const std::vector<QW> whole_face = {QW{{Rat(1.), Rat(0.), Rat(0.)}}, QW{{Rat(0.), Rat(1.), Rat(0.)}},
+                                            QW{{Rat(0.), Rat(0.), Rat(1.)}}};
+        for (size_t k = 0; k < S1.faces().size(); ++k) {
+            FaceCone fc;
+            fc.f = S1.faces()[k];
+            const bool is_fixed = fixed.count(fc.f) > 0;
+            const bool id_face = same_centre && is_fixed &&
+                                 QPointEq()(S1.exact(fc.f[0]), S2.exact(fc.f[0])) &&
+                                 QPointEq()(S1.exact(fc.f[1]), S2.exact(fc.f[1])) &&
+                                 QPointEq()(S1.exact(fc.f[2]), S2.exact(fc.f[2]));
+            fc.corner = {{S1.exact(fc.f[0]), S1.exact(fc.f[1]), S1.exact(fc.f[2])}};
+            fc.whole = make_cell(fc.corner, whole_face, id_face);
+            fc.split = !is_fixed && bool(cap.cells);
+            faces.push_back(std::move(fc));
+        }
+        const auto parts_of = [&](FaceCone& fc) -> const std::vector<Cell>& {
+            if (!fc.built) {
+                for (const auto& poly : cap.cells(fc.f, forward)) fc.parts.push_back(make_cell(fc.corner, poly, false));
+                fc.built = true;
+            }
+            return fc.parts;
+        };
+        const auto clip_cell = [&](std::vector<PieceVertex> sub, const Cell& c) {
+            for (size_t i = 0; i < c.P.size() && !sub.empty(); ++i) {
+                if (c.sg[i] == 0) continue; // a repeated corner
+                sub = clip_plane(sub, s1, c.P[i], c.P[(i + 1) % c.P.size()], c.sg[i], name1);
+            }
+            return sub;
+        };
+        const size_t n2 = S2.tets().size();
+        std::vector<std::array<QPoint, 4>> s2_q(n2);
+        std::vector<std::pair<Eigen::Vector3d, Eigen::Vector3d>> s2_box(n2);
+        for (size_t t = 0; t < n2; ++t) {
+            const Tet& t2 = S2.tets()[t];
+            s2_q[t] = {{S2.exact(t2[0]), S2.exact(t2[1]), S2.exact(t2[2]), S2.exact(t2[3])}};
+            std::vector<PieceVertex> tb;
+            tb.reserve(4);
+            for (const auto& x : s2_q[t]) tb.push_back(PieceVertex{0, QBary{}, x});
+            s2_box[t] = box_of(tb);
+        }
+        std::unordered_map<uint32_t, QPoint> image; // by vertex id
+        std::unordered_map<uint64_t, QBary> bary_cache; // by vertex id and tet of S2
+        std::vector<std::optional<QTetFrame>> s2_frame(S2.tets().size());
+        std::vector<Piece> out;
+        for (Piece& pc : pieces) {
+            const Tet& tt = S1.tets()[*S1.index_of(pc.t)];
+            const std::array<QPoint, 4> corners = {{S1.exact(tt[0]), S1.exact(tt[1]), S1.exact(tt[2]), S1.exact(tt[3])}};
+            const std::array<const QPoint*, 4> cp = {{&corners[0], &corners[1], &corners[2], &corners[3]}};
+            for (auto& v : pc.v) {
+                std::array<Rat, 4> w;
+                for (int k = 0; k < 4; ++k) w[k] = v.b[index_in(pc.t, tt[k])];
+                v.x = q_combine(w, cp);
+                ctx.seed(this, side1, v.x, v.id);
+            }
+            const auto pbox = box_of(pc.v);
+            // Fast path: if pc meets no non-identity cone, its image is Y == X identically with
+            // zero S1 cone cuts (and zero S2 tet cuts when tt itself is unchanged in S2).
+            if (same_centre) {
+                bool hits_moving = false;
+                for (const FaceCone& fc : faces) {
+                    if (fc.whole.identity || !boxes_meet(pbox, fc.whole.box)) continue;
+                    if (!clip_cell(pc.v, fc.whole).empty()) {
+                        hits_moving = true;
+                        break;
+                    }
+                }
+                if (!hits_moving) {
+                    if (const auto idx2 = S2.index_of(tt)) {
+                        const Tet& t2 = S2.tets()[*idx2];
+                        if (QPointEq()(S1.exact(t2[0]), S2.exact(t2[0])) &&
+                            QPointEq()(S1.exact(t2[1]), S2.exact(t2[1])) &&
+                            QPointEq()(S1.exact(t2[2]), S2.exact(t2[2])) &&
+                            QPointEq()(S1.exact(t2[3]), S2.exact(t2[3]))) {
+                            Piece q{t2, pc.v, pc.poly};
+                            for (auto& v : q.v) {
+                                QBary nb;
+                                for (int k = 0; k < 4; ++k) nb[k] = v.b[index_in(pc.t, t2[k])];
+                                v.b = std::move(nb);
+                                ctx.seed(this, side2 + 2, v.x, v.id);
+                            }
+                            out.push_back(std::move(q));
+                            continue;
+                        }
+                    }
+                    for (const auto& v : pc.v) ctx.seed(this, side2 + 2, v.x, v.id);
+                    for (size_t ti = 0; ti < n2; ++ti) {
+                        if (!boxes_meet(pbox, s2_box[ti])) continue;
+                        const auto& q2 = s2_q[ti];
+                        auto in = clip_tet(pc.v, {{&q2[0], &q2[1], &q2[2], &q2[3]}}, name2);
+                        if (in.empty()) continue;
+                        for (auto& v : in) {
+                            const uint64_t bkey = (uint64_t(v.id) << 20) ^ uint64_t(ti);
+                            auto it = bary_cache.find(bkey);
+                            if (it == bary_cache.end()) {
+                                if (!s2_frame[ti]) s2_frame[ti] = q_frame(q2[0], q2[1], q2[2], q2[3]);
+                                if (s2_frame[ti]->flat) throw Fail("radial: a flat tet");
+                                it = bary_cache.emplace(bkey, q_barycentric(*s2_frame[ti], v.x)).first;
+                            }
+                            v.b = it->second;
+                        }
+                        out.push_back(Piece{S2.tets()[ti], std::move(in), pc.poly});
+                    }
+                    continue;
+                }
+            }
+            // the piece's parts: in each face's cone, then in each of the cap's cells there
+            std::vector<std::pair<std::vector<PieceVertex>, const Cell*>> parts;
+            for (FaceCone& fc : faces) {
+                if (!boxes_meet(pbox, fc.whole.box)) continue;
+                auto in_cone = clip_cell(pc.v, fc.whole);
+                if (in_cone.empty()) continue;
+                if (!fc.split) {
+                    parts.emplace_back(std::move(in_cone), &fc.whole);
+                    continue;
+                }
+                const auto cbox = box_of(in_cone);
+                for (const Cell& c : parts_of(fc)) {
+                    if (!boxes_meet(cbox, c.box)) continue;
+                    auto in_cell = clip_cell(in_cone, c);
+                    if (!in_cell.empty()) parts.emplace_back(std::move(in_cell), &c);
+                }
+            }
+            for (auto& [sub, cp_] : parts) {
+                const Cell& c = *cp_;
+                // the cell's piece mapped: each vertex by the point map, once
+                std::vector<PieceVertex> img;
+                img.reserve(sub.size());
+                for (const auto& v : sub) {
+                    auto it = image.find(v.id);
+                    if (it == image.end()) {
+                        QPoint Y;
+                        if (c.identity) {
+                            Y = v.x;
+                        } else {
+                            try {
+                                Y = image_of(S1, S2, v.x, forward);
+                            } catch (const std::runtime_error&) {
+                                throw Fail("radial: a vertex out of its patch");
+                            }
+                        }
+                        it = image.emplace(v.id, std::move(Y)).first;
+                        ctx.seed(this, side2 + 2, it->second, v.id);
+                    }
+                    img.push_back(PieceVertex{v.id, QBary{}, it->second});
+                }
+                // If the mapped corners of a >3-gon bend slightly across two surface-chart boundary
+                // walls, split `sub` on its exact coplanar corners before 3D tet clipping so every
+                // clipped polygon lies in a single exact plane.
+                bool img_coplanar = true;
+                for (size_t k2 = 3; k2 < img.size() && img_coplanar; ++k2) {
+                    if (qdet(img[0].x, img[1].x, img[2].x, img[k2].x).get_sign() != 0) {
+                        img_coplanar = false;
+                    }
+                }
+                std::vector<std::vector<PieceVertex>> imgs;
+                if (img_coplanar) {
+                    imgs.push_back(std::move(img));
+                } else {
+                    std::vector<uint32_t> order(sub.size());
+                    for (size_t k2 = 0; k2 < sub.size(); ++k2) order[k2] = uint32_t(k2);
+                    std::sort(order.begin(), order.end(), [&](uint32_t a, uint32_t b) {
+                        return sub[a].id < sub[b].id;
+                    });
+                    std::vector<uint32_t> rank_of(sub.size());
+                    std::vector<QPoint> rank_pos(sub.size());
+                    std::vector<PieceVertex> rank_img(sub.size());
+                    for (size_t r = 0; r < sub.size(); ++r) {
+                        rank_of[order[r]] = uint32_t(r);
+                        rank_pos[r] = sub[order[r]].x;
+                        rank_img[r] = img[order[r]];
+                    }
+                    std::vector<uint32_t> loop(sub.size());
+                    for (size_t k2 = 0; k2 < sub.size(); ++k2) loop[k2] = rank_of[k2];
+                    for (const auto& tri : triangulate_convex(std::move(loop), rank_pos)) {
+                        imgs.push_back({rank_img[tri[0]], rank_img[tri[1]], rank_img[tri[2]]});
+                    }
+                }
+                // and cut by S2's tets
+                for (const auto& im : imgs) {
+                    const auto ibox = box_of(im);
+                    for (size_t ti = 0; ti < n2; ++ti) {
+                        if (!boxes_meet(ibox, s2_box[ti])) continue;
+                        const auto& q2 = s2_q[ti];
+                        auto in = clip_tet(im, {{&q2[0], &q2[1], &q2[2], &q2[3]}}, name2);
+                        if (in.empty()) continue;
+                        for (auto& v : in) {
+                            // a vertex's coordinates in a tet once, however many pieces share it
+                            const uint64_t key = (uint64_t(v.id) << 20) ^ uint64_t(ti);
+                            auto it = bary_cache.find(key);
+                            if (it == bary_cache.end()) {
+                                if (!s2_frame[ti]) s2_frame[ti] = q_frame(q2[0], q2[1], q2[2], q2[3]);
+                                if (s2_frame[ti]->flat) throw Fail("radial: a flat tet");
+                                it = bary_cache.emplace(key, q_barycentric(*s2_frame[ti], v.x)).first;
+                            }
+                            v.b = it->second;
+                        }
+                        out.push_back(Piece{S2.tets()[ti], std::move(in), pc.poly});
+                    }
+                }
+            }
+        }
+        pieces = std::move(out);
+    }
+    /// The radial map exactly: (t, b), b exact in t's order, to the tet of S2 holding the image
+    /// and its exact coordinates; across the cap by the cap map's exact form where it has one.
+    void exact_core(
+        const StarPatch& S1,
+        const StarPatch& S2,
+        const Tet& tt,
+        Tet& t,
+        QBary& b,
+        const bool forward) const
+    {
+        using Q = wmtk::Rational;
+        std::array<Q, 4> w;
+        std::array<QPoint, 4> corners;
+        std::array<const QPoint*, 4> cp;
+        for (int k = 0; k < 4; ++k) {
+            w[k] = b[index_in(t, tt[k])];
+            if (w[k].get_sign() < 0) w[k] = Q(0.);
+            corners[k] = S1.exact(tt[k]);
+            cp[k] = &corners[k];
+        }
+        const QPoint X = q_combine(w, cp);
+        if (QPointEq()(S1.exact_centre(), S2.exact_centre()) && S2.index_of(tt).has_value() &&
+            QPointEq()(S1.exact(tt[0]), S2.exact(tt[0])) &&
+            QPointEq()(S1.exact(tt[1]), S2.exact(tt[1])) &&
+            QPointEq()(S1.exact(tt[2]), S2.exact(tt[2])) &&
+            QPointEq()(S1.exact(tt[3]), S2.exact(tt[3]))) {
+            StarPatch::ExactExit ex;
+            try {
+                ex = S1.exit(X);
+            } catch (const std::runtime_error&) {
+                throw Fail("radial: a point out of its patch");
+            }
+            const Tri& f = S1.faces()[ex.face];
+            if (fixed.count(f) &&
+                QPointEq()(S1.exact(f[0]), S2.exact(f[0])) &&
+                QPointEq()(S1.exact(f[1]), S2.exact(f[1])) &&
+                QPointEq()(S1.exact(f[2]), S2.exact(f[2]))) {
+                return;
+            }
+        }
+        const QPoint Y = image_of(S1, S2, X, forward);
         const auto loc = S2.locate_exact(Y);
         if (!loc) throw Fail("radial: an image out of its patch");
         t = S2.tets()[loc->first];
@@ -829,6 +1487,85 @@ struct SplitPair : Pair
         }
         for (int k = 0; k < 4; ++k) b[k] = nb[nt[k]];
         t = nt;
+    }
+    void map_pieces(std::vector<Piece>& pieces, const bool forward, PieceContext& ctx) const override
+    {
+        const auto in_common = [this](Vid v) {
+            return std::find(common.begin(), common.end(), v) != common.end();
+        };
+        const Rat n_common = Rat(double(common.size()));
+        std::vector<Piece> out;
+        for (Piece& pc : pieces) {
+            // a cut's vertex named by its canonical non-zero (Vid, Rat) barycentric support, so
+            // two tets sharing a face or edge name the same cut point identically
+            const auto name = [&](const PieceVertex& v) {
+                return ctx.id_of_bary(this, forward ? 4 : 5, pc.t, v.b); // NOLINT
+            };
+            if (!forward) {
+                // back: one tet into its parent, affine
+                const Vid mv = m;
+                std::set<Vid> want;
+                for (const Vid v : pc.t) {
+                    if (v != mv) want.insert(v);
+                }
+                for (const Vid v : common) want.insert(v);
+                const auto it = std::find_if(removed.begin(), removed.end(), [&](const auto& kv) {
+                    return std::set<Vid>(kv.first.begin(), kv.first.end()) == want;
+                });
+                if (it == removed.end()) throw Fail("split: no tet to unsplit into");
+                const Tet nt = it->second;
+                Piece q{nt, {}, pc.poly};
+                for (const auto& v : pc.v) {
+                    std::map<Vid, Rat> lam;
+                    for (int k = 0; k < 4; ++k) lam[pc.t[k]] = v.b[k];
+                    const Rat share = lam[mv] / n_common;
+                    PieceVertex w{v.id, QBary{}, v.x};
+                    for (int k = 0; k < 4; ++k) {
+                        Rat x = lam.count(nt[k]) ? lam[nt[k]] : Rat(0.);
+                        if (in_common(nt[k])) x = x + share;
+                        w.b[k] = x;
+                    }
+                    q.v.push_back(std::move(w));
+                }
+                out.push_back(std::move(q));
+                continue;
+            }
+            // forward: the cell of each corner u of the split simplex -- where its coordinate
+            // is the smallest of theirs (ties to the first, as map() takes them) -- into the
+            // tet replacing u by m
+            for (size_t iu = 0; iu < common.size(); ++iu) {
+                const Vid u = common[iu];
+                std::vector<PieceVertex> sub = pc.v;
+                for (size_t iv = 0; iv < common.size() && !sub.empty(); ++iv) {
+                    if (iv == iu) continue;
+                    const Vid v = common[iv];
+                    std::vector<Rat> val;
+                    for (const auto& pv : sub) val.push_back(pv.b[index_in(pc.t, v)] - pv.b[index_in(pc.t, u)]);
+                    sub = clip_half(sub, val, iu < iv ? 1 : -1, name);
+                }
+                if (sub.empty()) continue;
+                Tet nt = pc.t;
+                std::replace(nt.begin(), nt.end(), u, m);
+                nt = split.at(sorted(nt));
+                Piece q{nt, {}, pc.poly};
+                for (const auto& v : sub) {
+                    std::map<Vid, Rat> lam;
+                    for (int k = 0; k < 4; ++k) lam[pc.t[k]] = v.b[k];
+                    PieceVertex w{v.id, QBary{}, v.x};
+                    for (int k = 0; k < 4; ++k) {
+                        const Vid x = nt[k];
+                        if (x == m) {
+                            w.b[k] = n_common * lam[u];
+                        } else {
+                            w.b[k] = in_common(x) ? lam[x] - lam[u] : lam[x];
+                        }
+                    }
+                    q.v.push_back(std::move(w));
+                }
+                out.push_back(std::move(q));
+            }
+        }
+        pieces = std::move(out);
     }
     void map_q(Tet& t, QBary& b, const bool forward, const size_t terms) const override
     {
@@ -913,6 +1650,92 @@ struct AtlasPair : Pair
         map_core(t, b, forward);
         round_bary(b, terms);
     }
+    void map_pieces(std::vector<Piece>& pieces, const bool forward, PieceContext& ctx) const override
+    {
+        // affine on each of the atlas's tets on this side intersected with the preimage of each
+        // of its tets on the other: cut in space by the first, in the parameter domain by the
+        // second, then into this pair's tets on the other side
+        const Tets& TB = forward ? A->before() : A->after();
+        const Tets& TA = forward ? A->after() : A->before();
+        const Tets& T2 = forward ? Ta : Tb;
+        const auto& Xq = A->physical_exact();
+        const auto& Uq = A->parameter_exact();
+        const int side = forward ? 0 : 1;
+        const auto name_x = [&](const PieceVertex& v) { return ctx.id_of(this, side, v.x); };
+        const auto name_u = [&](const PieceVertex& v) { return ctx.id_of(this, side + 6, v.x); };
+        const auto name_y = [&](const PieceVertex& v) { return ctx.id_of(this, side + 8, v.x); };
+        const auto corners = [](const std::vector<atlas::QVec>& P, const Tet& t) {
+            return std::array<const QPoint*, 4>{{&P[t[0]], &P[t[1]], &P[t[2]], &P[t[3]]}};
+        };
+        const auto box4 = [](const std::array<const QPoint*, 4>& c) {
+            std::vector<PieceVertex> v;
+            for (const QPoint* x : c) v.push_back(PieceVertex{0, QBary{}, *x});
+            return box_of(v);
+        };
+        std::vector<Piece> out;
+        for (Piece& pc : pieces) {
+            for (auto& v : pc.v) {
+                std::array<Rat, 4> w;
+                std::array<const QPoint*, 4> cp;
+                for (int k = 0; k < 4; ++k) {
+                    w[k] = v.b[k];
+                    cp[k] = &Pq[pc.t[k]];
+                }
+                v.x = q_combine(w, cp);
+                ctx.seed(this, side, v.x, v.id);
+            }
+            const auto pbox = box_of(pc.v);
+            for (const Tet& tb : TB) {
+                const auto cb = corners(Xq, tb);
+                if (!boxes_meet(pbox, box4(cb))) continue;
+                auto sub = clip_tet(pc.v, cb, name_x);
+                if (sub.empty()) continue;
+                // into the parameter domain, affinely on tb
+                const auto ub = corners(Uq, tb);
+                std::vector<PieceVertex> par;
+                for (const auto& v : sub) {
+                    const auto l = q_barycentric(v.x, *cb[0], *cb[1], *cb[2], *cb[3]);
+                    if (!l) throw Fail("atlas: a flat tet");
+                    std::array<Rat, 4> w = *l;
+                    const QPoint u = q_combine(w, ub);
+                    ctx.seed(this, side + 6, u, v.id);
+                    par.push_back(PieceVertex{v.id, QBary{}, u});
+                }
+                const auto ubox = box_of(par);
+                for (const Tet& ta : TA) {
+                    const auto ua = corners(Uq, ta);
+                    if (!boxes_meet(ubox, box4(ua))) continue;
+                    auto psub = clip_tet(par, ua, name_u);
+                    if (psub.empty()) continue;
+                    // back into space, affinely on ta
+                    const auto ca = corners(Xq, ta);
+                    std::vector<PieceVertex> img;
+                    for (const auto& v : psub) {
+                        const auto l = q_barycentric(v.x, *ua[0], *ua[1], *ua[2], *ua[3]);
+                        if (!l) throw Fail("atlas: a flat parameter tet");
+                        std::array<Rat, 4> w = *l;
+                        const QPoint y = q_combine(w, ca);
+                        ctx.seed(this, side + 8, y, v.id);
+                        img.push_back(PieceVertex{v.id, QBary{}, y});
+                    }
+                    const auto ibox = box_of(img);
+                    for (const Tet& t2 : T2) {
+                        const auto c2 = corners(Pq, t2);
+                        if (!boxes_meet(ibox, box4(c2))) continue;
+                        auto in = clip_tet(img, c2, name_y);
+                        if (in.empty()) continue;
+                        for (auto& v : in) {
+                            const auto l = q_barycentric(v.x, *c2[0], *c2[1], *c2[2], *c2[3]);
+                            if (!l) throw Fail("atlas: a flat tet after");
+                            v.b = *l;
+                        }
+                        out.push_back(Piece{t2, std::move(in), pc.poly});
+                    }
+                }
+            }
+        }
+        pieces = std::move(out);
+    }
     void map_core(Tet& t, QBary& b, const bool forward) const
     {
         using atlas::Q;
@@ -980,21 +1803,87 @@ struct AtlasPair : Pair
     }
 };
 
+/// A surface map cell's corner of a face (its coordinates in the face, doubles summing to one to
+/// a rounding) exactly, summing to one exactly: negatives cleared, the largest one minus the
+/// others. Then the cell maps are affine in exact arithmetic, no division by a sum, and their
+/// inverses exact.
+QW canonical_corner(const Eigen::Vector3d& v)
+{
+    QW q;
+    int m = 0;
+    for (int k = 1; k < 3; ++k) {
+        if (v[k] > v[m]) m = k;
+    }
+    Rat rest(0.);
+    for (int k = 0; k < 3; ++k) {
+        if (k == m) continue;
+        q[k] = Rat(std::max(v[k], 0.));
+        rest = rest + q[k];
+    }
+    q[m] = Rat(1.) - rest;
+    return q;
+}
+
 /// The surface map's local maps of an operation, by face.
 struct CellIndex
 {
     std::vector<const SurfaceMap::Cell*> cells;
     std::map<uint64_t, std::vector<std::pair<size_t, size_t>>> index[2];
+    std::vector<std::vector<std::array<QW, 3>>> sub_q[2];
 
-    explicit CellIndex(std::vector<const SurfaceMap::Cell*> cs)
+    explicit CellIndex(
+        std::vector<const SurfaceMap::Cell*> cs,
+        const VolumeMap::Faces* faces = nullptr)
         : cells(std::move(cs))
     {
-        for (size_t c = 0; c < cells.size(); ++c) {
-            for (size_t p = 0; p < cells[c]->before.size(); ++p) {
-                index[0][cells[c]->before[p].fid].emplace_back(c, p);
-            }
-            for (size_t p = 0; p < cells[c]->after.size(); ++p) {
-                index[1][cells[c]->after[p].fid].emplace_back(c, p);
+        for (int side = 0; side < 2; ++side) {
+            sub_q[side].resize(cells.size());
+            std::map<std::pair<Vid, Vid>, std::vector<std::pair<double, std::pair<Rat, Rat>>>>
+                edge_splits;
+            const auto* f_list =
+                faces ? (side == 0 ? &faces->before : &faces->after) : nullptr;
+            for (size_t c = 0; c < cells.size(); ++c) {
+                const auto& fs = side == 0 ? cells[c]->before : cells[c]->after;
+                sub_q[side][c].resize(fs.size());
+                for (size_t p = 0; p < fs.size(); ++p) {
+                    index[side][fs[p].fid].emplace_back(c, p);
+                    const auto* tr =
+                        f_list ? VolumeMap::Faces::by_fid(*f_list, fs[p].fid) : nullptr;
+                    for (int k = 0; k < 3; ++k) {
+                        const Eigen::Vector3d& v = fs[p].sub[k];
+                        QW q = canonical_corner(v);
+                        if (tr) {
+                            int nz_idx[3] = {0, 0, 0};
+                            int nnz = 0;
+                            for (int j = 0; j < 3; ++j) {
+                                if (q[j].get_sign() > 0) nz_idx[nnz++] = j;
+                            }
+                            if (nnz == 2) {
+                                const int i0 = nz_idx[0], i1 = nz_idx[1];
+                                const Vid u0 = tr->stored[i0], u1 = tr->stored[i1];
+                                const Vid ulo = std::min(u0, u1), uhi = std::max(u0, u1);
+                                const int ilo = (u0 == ulo) ? i0 : i1;
+                                const int ihi = (u0 == ulo) ? i1 : i0;
+                                const double wlo = std::max(v[ilo], 0.0);
+                                auto& vec = edge_splits[{ulo, uhi}];
+                                bool matched = false;
+                                for (const auto& [wp, qp] : vec) {
+                                    if (std::abs(wlo - wp) < 1e-11) {
+                                        q = {{Rat(0.), Rat(0.), Rat(0.)}};
+                                        q[ilo] = qp.first;
+                                        q[ihi] = qp.second;
+                                        matched = true;
+                                        break;
+                                    }
+                                }
+                                if (!matched) {
+                                    vec.emplace_back(wlo, std::make_pair(q[ilo], q[ihi]));
+                                }
+                            }
+                        }
+                        sub_q[side][c][p][k] = std::move(q);
+                    }
+                }
             }
         }
     }
@@ -1065,12 +1954,11 @@ struct CellIndex
                    c[1][0] * (c[0][1] * c[2][2] - c[0][2] * c[2][1]) +
                    c[2][0] * (c[0][1] * c[1][2] - c[0][2] * c[1][1]);
         };
-        const auto qv = [](const Eigen::Vector3d& v) { return QW{{Q(v[0]), Q(v[1]), Q(v[2])}}; };
         std::optional<std::pair<size_t, std::array<Q, 2>>> best;
         Q best_min(0.);
         for (const auto& [c, p] : it->second) {
             const SurfaceMap::Face& piece = forward ? cells[c]->before[p] : cells[c]->after[p];
-            const std::array<QW, 3> S = {{qv(piece.sub[0]), qv(piece.sub[1]), qv(piece.sub[2])}};
+            const std::array<QW, 3>& S = sub_q[src][c][p];
             const Q D = det3(S);
             if (D.get_sign() == 0) continue;
             std::array<Q, 3> lam;
@@ -1097,11 +1985,13 @@ struct CellIndex
             if (mn.get_sign() >= 0) break;
         }
         if (!best) return {fid, bs};
+        const int dst_side = 1 - src;
         const auto& dst = forward ? cells[best->first]->after : cells[best->first]->before;
         const std::array<Q, 2>& q = best->second;
         std::optional<std::pair<uint64_t, QW>> out;
         Q out_min(0.);
-        for (const SurfaceMap::Face& g : dst) {
+        for (size_t gi = 0; gi < dst.size(); ++gi) {
+            const SurfaceMap::Face& g = dst[gi];
             const Q ax(g.uv[0][0]), ay(g.uv[0][1]);
             const Q e1x = Q(g.uv[1][0]) - ax, e1y = Q(g.uv[1][1]) - ay;
             const Q e2x = Q(g.uv[2][0]) - ax, e2y = Q(g.uv[2][1]) - ay;
@@ -1115,7 +2005,8 @@ struct CellIndex
             QW w = {{Q(0.), Q(0.), Q(0.)}};
             for (int k = 0; k < 3; ++k) {
                 const Q lk = l[k].get_sign() < 0 ? Q(0.) : l[k];
-                for (int d = 0; d < 3; ++d) w[d] = w[d] + lk * Q(g.sub[k][d]);
+                const QW& gk = sub_q[dst_side][best->first][gi][k];
+                for (int d = 0; d < 3; ++d) w[d] = w[d] + lk * gk[d];
             }
             const Q sum = w[0] + w[1] + w[2];
             for (auto& x : w) x = x / sum;
@@ -1152,7 +2043,7 @@ public:
         for (size_t k = 0; k < m_A.size(); ++k) m_region[sorted(m_A[k])] = ra[k];
         for (const auto& t : faces.before) m_surf_b.insert(t.face);
         for (const auto& t : faces.after) m_surf_a.insert(t.face);
-        m_cell_index = std::make_shared<CellIndex>(m_cells);
+        m_cell_index = std::make_shared<CellIndex>(m_cells, &m_faces);
         m_Pb = e.positions;
         m_Pa = e.positions_after();
         if (e.has_exact()) {
@@ -1385,6 +2276,148 @@ private:
             QW w2;
             for (int k = 0; k < 3; ++k) w2[index_in(g2, stored2[k])] = b2[k];
             return rename_q(from_r, g2, w2);
+        };
+        // The cells on which out.q is affine, in the face's coordinates: the pieces of the face
+        // the surface map's cells hold, each cut by the faces after it maps onto, and by the
+        // corner choices of a split face's renaming after.
+        out.cells = [=](const Tri& face, const bool forward) -> std::vector<std::vector<QW>> {
+            using Q = Rat;
+            using Poly = std::vector<QW>;
+            const QW e0{{Q(1.), Q(0.), Q(0.)}}, e1{{Q(0.), Q(1.), Q(0.)}}, e2{{Q(0.), Q(0.), Q(1.)}};
+            const std::vector<Poly> whole = {{e0, e1, e2}};
+            if (barycentric) return whole;
+            const Rename& to_r = forward ? to_real_b : to_real_a;
+            const Rename& from_r = forward ? from_real_a : from_real_b;
+            const auto& src = forward ? F->before : F->after;
+            const auto& dst = forward ? F->after : F->before;
+            const Tri g = rename_q(to_r, face, e0).first;
+            const auto* it = VolumeMap::Faces::find(src, g);
+            if (!it) throw Fail("cap cells: a face that is not tracked");
+            const auto idx = cells->index[forward ? 0 : 1].find(it->fid);
+            if (idx == cells->index[forward ? 0 : 1].end()) return whole;
+            // the face's point w in the stored order of its real face
+            const auto bs_of = [&](const QW& w) {
+                const auto [gg, wg] = rename_q(to_r, face, w);
+                QW bs;
+                for (int k = 0; k < 3; ++k) bs[k] = wg[index_in(g, it->stored[k])];
+                return bs;
+            };
+            // 2D clipping by an affine function's sign, by its values at the vertices
+            const auto clip = [](const Poly& p, const std::function<Q(const QW&)>& f) -> Poly {
+                if (p.empty()) return p;
+                std::vector<Q> val;
+                bool pos = false, neg = false;
+                for (const QW& w : p) {
+                    val.push_back(f(w));
+                    pos = pos || val.back().get_sign() > 0;
+                    neg = neg || val.back().get_sign() < 0;
+                }
+                if (!neg) return pos ? p : Poly{};
+                if (!pos) return {};
+                Poly o;
+                for (size_t i = 0; i < p.size(); ++i) {
+                    const size_t j = (i + 1) % p.size();
+                    const int si = val[i].get_sign(), sj = val[j].get_sign();
+                    if (si >= 0) o.push_back(p[i]);
+                    if ((si > 0 && sj < 0) || (si < 0 && sj > 0)) {
+                        const Q tau = val[i] / (val[i] - val[j]);
+                        QW w;
+                        for (int c = 0; c < 3; ++c) w[c] = p[i][c] + tau * (p[j][c] - p[i][c]);
+                        o.push_back(w);
+                    }
+                }
+                return o.size() < 3 ? Poly{} : o;
+            };
+            const auto det3 = [](const std::array<QW, 3>& c) {
+                return c[0][0] * (c[1][1] * c[2][2] - c[1][2] * c[2][1]) -
+                       c[1][0] * (c[0][1] * c[2][2] - c[0][2] * c[2][1]) +
+                       c[2][0] * (c[0][1] * c[1][2] - c[0][2] * c[1][1]);
+            };
+            const int src_side = forward ? 0 : 1;
+            const int dst_side = 1 - src_side;
+            std::vector<Poly> result;
+            for (const auto& [c, pi] : idx->second) {
+                const SurfaceMap::Face& piece =
+                    forward ? cells->cells[c]->before[pi] : cells->cells[c]->after[pi];
+                const std::array<QW, 3>& S = cells->sub_q[src_side][c][pi];
+                const Q D = det3(S);
+                if (D.get_sign() == 0) continue;
+                // the piece's coordinates of w, affine in w
+                const auto lam = [&](const QW& w) {
+                    const QW bs = bs_of(w);
+                    std::array<Q, 3> l;
+                    for (int k = 0; k < 3; ++k) {
+                        std::array<QW, 3> Sk = S;
+                        Sk[k] = bs;
+                        l[k] = det3(Sk) / D;
+                    }
+                    return l;
+                };
+                Poly poly = whole[0];
+                for (int k = 0; k < 3 && !poly.empty(); ++k) {
+                    poly = clip(poly, [&](const QW& w) { return lam(w)[k]; });
+                }
+                if (poly.empty()) continue;
+                const auto uv = [&](const QW& w) {
+                    const auto l = lam(w);
+                    std::array<Q, 2> q = {{Q(0.), Q(0.)}};
+                    for (int k = 0; k < 3; ++k) {
+                        for (int d = 0; d < 2; ++d) q[d] = q[d] + l[k] * Q(piece.uv[k][d]);
+                    }
+                    return q;
+                };
+                const auto& after = forward ? cells->cells[c]->after : cells->cells[c]->before;
+                for (size_t gi = 0; gi < after.size(); ++gi) {
+                    const SurfaceMap::Face& gf = after[gi];
+                    const Q ax(gf.uv[0][0]), ay(gf.uv[0][1]);
+                    const Q e1x = Q(gf.uv[1][0]) - ax, e1y = Q(gf.uv[1][1]) - ay;
+                    const Q e2x = Q(gf.uv[2][0]) - ax, e2y = Q(gf.uv[2][1]) - ay;
+                    const Q DD = e1x * e2y - e1y * e2x;
+                    if (DD.get_sign() == 0) continue;
+                    const auto l_of = [&](const QW& w) {
+                        const auto q = uv(w);
+                        const Q rx = q[0] - ax, ry = q[1] - ay;
+                        const Q l1 = (rx * e2y - ry * e2x) / DD, l2 = (e1x * ry - e1y * rx) / DD;
+                        return std::array<Q, 3>{{Q(1.) - l1 - l2, l1, l2}};
+                    };
+                    Poly q = poly;
+                    for (int k = 0; k < 3 && !q.empty(); ++k) {
+                        q = clip(q, [&](const QW& w) { return l_of(w)[k]; });
+                    }
+                    if (q.empty()) continue;
+                    const auto* jt = VolumeMap::Faces::by_fid(dst, gf.fid);
+                    const std::vector<int> choose =
+                        jt && from_r.chooses ? from_r.chooses(jt->face) : std::vector<int>{};
+                    if (choose.empty()) {
+                        result.push_back(std::move(q));
+                        continue;
+                    }
+                    // the face after's coordinates (its naming), affine on this cell
+                    const std::array<QW, 3>& G = cells->sub_q[dst_side][c][gi];
+                    const auto w2_of = [&](const QW& w) {
+                        const auto l = l_of(w);
+                        QW st = {{Q(0.), Q(0.), Q(0.)}};
+                        for (int j = 0; j < 3; ++j) {
+                            for (int k = 0; k < 3; ++k) st[k] = st[k] + l[j] * G[j][k];
+                        }
+                        QW w2;
+                        for (int k = 0; k < 3; ++k) w2[index_in(jt->face, jt->stored[k])] = st[k];
+                        return w2;
+                    };
+                    for (size_t a = 0; a < choose.size(); ++a) {
+                        Poly r = q;
+                        for (size_t b = 0; b < choose.size() && !r.empty(); ++b) {
+                            if (b == a) continue;
+                            r = clip(r, [&](const QW& w) {
+                                const QW w2 = w2_of(w);
+                                return w2[choose[b]] - w2[choose[a]];
+                            });
+                        }
+                        if (!r.empty()) result.push_back(std::move(r));
+                    }
+                }
+            }
+            return result;
         };
         return out;
     }
@@ -2326,6 +3359,18 @@ private:
             nb[m] = Rat(double(cin.size())) * lam[lo];
             return {f, QW{{nb[f[0]], nb[f[1]], nb[f[2]]}}};
         };
+        // from_real_b chooses, on a split face, the piece of the corner whose coordinate is
+        // least, among those of the split simplex in the face, ties to the first in cv's order
+        from_real_b.chooses = [=](const Tri& g) -> std::vector<int> {
+            bool split = false;
+            for (const auto& [piece, parent] : sub_of) split = split || parent == g;
+            if (!split) return {};
+            std::vector<int> out;
+            for (const Vid u : cv) {
+                if (contains(g, u)) out.push_back(index_in(g, u));
+            }
+            return out;
+        };
         cap = cell_cap(to_real_b, from_real_b);
     }
 
@@ -2935,12 +3980,25 @@ std::vector<VolumePoint> VolumeMap::map(std::vector<VolumePoint> pts, const bool
     // A point stored with L further terms is carried through the operations at K(L) doubles:
     // as doubles for L = 0, else with exact coordinates through each pair, rounded to L + 1
     // doubles between them (so a point mapped back with its terms takes the same path).
+    // Certified, every point is tried as doubles first (still starting at its exact point, and
+    // checked against it below): nearly all are in tets where doubles return them to it, and
+    // one that does not is mapped again at its own precision at least.
     const auto K = [](const size_t L) { return L == 0 ? size_t(0) : L + 1; };
+    const size_t min_level =
+        (m_options.certify && m_options.source_accuracy < 0x1p-51) ? size_t(1) : size_t(0);
+    std::vector<size_t> level(pts.size(), 0);
+    std::vector<size_t> as_first(pts.size(), 0);
+    for (size_t n = 0; n < pts.size(); ++n) {
+        level[n] = m_options.certify
+                       ? (pts[n].tail.empty()
+                              ? min_level
+                              : std::max(min_level, std::min(pts[n].tail.size(), size_t(2))))
+                       : pts[n].tail.size();
+        as_first[n] = K(level[n]);
+    }
     std::vector<std::optional<ExactPoint>> fin;
-    std::vector<VolumePoint> out = map_once(pts, forward, fin);
-    std::vector<size_t> level(out.size(), 0);
+    std::vector<VolumePoint> out = map_once(pts, forward, fin, true, m_options.certify ? &as_first : nullptr);
     for (size_t n = 0; n < out.size(); ++n) {
-        level[n] = pts[n].tail.size();
         if (fin[n]) store(*fin[n], level[n], out[n]);
     }
     if (!m_options.certify) return out;
@@ -2985,7 +4043,9 @@ std::vector<VolumePoint> VolumeMap::map(std::vector<VolumePoint> pts, const bool
                 ++seen.uncertified;
                 continue;
             }
-            ++level[n];
+            level[n] = (level[n] == 0 && pts[n].tail.size() > 1)
+                           ? size_t(1)
+                           : std::max(level[n] + 1, pts[n].tail.size());
             again.push_back(pts[n]);
             again_prec.push_back(K(level[n]));
             next.push_back(n);
@@ -3062,6 +4122,7 @@ std::vector<VolumePoint> VolumeMap::map_once(
     // be out of; between operations without exact positions it is its rounding.
     std::vector<std::optional<history::ExactPoint>> exact_at(pts.size());
     std::vector<char> moved(pts.size(), 0);
+    std::vector<uint32_t> fallback_reg(pts.size(), VolumePoint::kAnyRegion);
     // per point carried at K > 0 doubles: a bound on how far its last placement's rounding moved it
     std::vector<double> placed_err(pts.size(), 0.);
     // the precision each point is carried at: the caller's, else as many doubles as it has
@@ -3148,6 +4209,14 @@ std::vector<VolumePoint> VolumeMap::map_once(
                 } else {
                     slack = std::sqrt(3.) * std::ldexp(pts[n].position.cwiseAbs().maxCoeff(), -52);
                 }
+                if (!geo.exact) {
+                    // When the history stores only double vertex positions, unrecorded midpoint
+                    // splits round inter-region face corners to doubles (~0.5 ulp).
+                    slack = std::max(
+                        slack,
+                        std::sqrt(3.) *
+                            std::ldexp(std::max(1.0, pts[n].position.cwiseAbs().maxCoeff()), -48));
+                }
                 auto lq = geo.locate_q(s1, T1, *exact_at[n], accept, slack);
                 if (!lq && !moved[n] && pts[n].tail.empty() && geo.exact) {
                     // Given as doubles, a point of the mesh as a file of the doubles has it: in
@@ -3160,7 +4229,39 @@ std::vector<VolumePoint> VolumeMap::map_once(
                 bt = lq->first;
                 bq = std::move(lq->second);
             }
-            if (any) pts[n].region = R1[bt];
+            const auto check_interface = [&]() {
+                bool multi_reg = false;
+                for (const uint32_t r : R1) {
+                    if (r != R1[bt]) {
+                        multi_reg = true;
+                        break;
+                    }
+                }
+                if (!multi_reg) return false;
+                const ExactPoint xq = exact_at[n] ? *exact_at[n] : to_q(pts[n].position);
+                if (geo.exact) {
+                    return geo
+                        .locate_q_strict(s1, T1, xq, [&](size_t q) { return R1[q] != R1[bt]; })
+                        .has_value();
+                }
+                const double near_slack =
+                    std::sqrt(3.) *
+                    std::ldexp(std::max(1.0, pts[n].position.cwiseAbs().maxCoeff()), -46);
+                return geo
+                    .locate_q(s1, T1, xq, [&](size_t q) { return R1[q] != R1[bt]; }, near_slack)
+                    .has_value();
+            };
+            if (any) {
+                if (geo.exact) {
+                    if (!check_interface()) {
+                        pts[n].region = R1[bt];
+                    } else if (fallback_reg[n] == VolumePoint::kAnyRegion) {
+                        fallback_reg[n] = R1[bt];
+                    }
+                } else if (fallback_reg[n] == VolumePoint::kAnyRegion && !check_interface()) {
+                    fallback_reg[n] = R1[bt];
+                }
+            }
             if (!tried) {
                 om = op(k);
                 tried = true;
@@ -3188,7 +4289,8 @@ std::vector<VolumePoint> VolumeMap::map_once(
                 ++seen.through_failed;
                 continue;
             }
-            if (it->second != pts[n].region) {
+            const uint32_t cur_reg = (pts[n].region == VolumePoint::kAnyRegion) ? R1[bt] : pts[n].region;
+            if (it->second != cur_reg) {
                 ++seen.region_changed;
                 // a map that does not keep the surface takes the point into another region:
                 // it is in that one now, for the operations that follow
@@ -3199,6 +4301,9 @@ std::vector<VolumePoint> VolumeMap::map_once(
                 std::all_of(t.begin(), t.end(), [&](Vid v) { return geo.stays(v); })) {
                 continue;
             }
+            const Eigen::Vector3d old_pos = pts[n].position;
+            const bool pre_on_interface =
+                (pts[n].region == VolumePoint::kAnyRegion) ? check_interface() : false;
             // placed exactly, at the exact positions (or the doubles, exactly): the next
             // operation locates the point so, whatever thin tets it lands in
             if (K == 0) {
@@ -3219,8 +4324,19 @@ std::vector<VolumePoint> VolumeMap::map_once(
                 }
                 placed_err[n] = std::ldexp(diam, 5 - 53 * int(K));
             }
-            move_point(n, to_d(*exact_at[n]));
+            const Eigen::Vector3d new_pos = to_d(*exact_at[n]);
+            if (pts[n].region == VolumePoint::kAnyRegion && !pre_on_interface &&
+                (new_pos - old_pos).norm() > 1e-13 * std::max(1.0, old_pos.norm())) {
+                pts[n].region = it->second;
+            }
+            move_point(n, new_pos);
             moved[n] = 1;
+        }
+    }
+    for (size_t n = 0; n < pts.size(); ++n) {
+        if (!moved[n] && pts[n].region == VolumePoint::kAnyRegion &&
+            fallback_reg[n] != VolumePoint::kAnyRegion) {
+            pts[n].region = fallback_reg[n];
         }
     }
     if (count) {
@@ -3231,6 +4347,2904 @@ std::vector<VolumePoint> VolumeMap::map_once(
         if (moved[n]) exact_out[n] = std::move(exact_at[n]);
     }
     return pts;
+}
+
+// ------------------------------------------------------------------ surfaces
+
+namespace {
+
+/// Whether a, b, c are on one line, exactly.
+bool collinear(const QPoint& a, const QPoint& b, const QPoint& c)
+{
+    Rat ab[3], ac[3];
+    for (int d = 0; d < 3; ++d) {
+        ab[d] = b[d] - a[d];
+        ac[d] = c[d] - a[d];
+    }
+    return !(ab[1] * ac[2] - ab[2] * ac[1]).get_sign() && !(ab[2] * ac[0] - ab[0] * ac[2]).get_sign() &&
+           !(ab[0] * ac[1] - ab[1] * ac[0]).get_sign();
+}
+
+/// A planar polygon (its corners in order; nearly convex, with straight runs of its boundary
+/// and corners a rounding pushed a hair in or out) into triangles on its corners alone, by ear
+/// clipping, exactly: in the coordinate plane its normal (Newell's) is most along, a corner is
+/// cut off only if it turns the polygon's way (no flat or folded triangle) and no other corner
+/// is in or on its triangle (none inside the new diagonal: no T-junction); the least such corner
+/// first (a canonical choice). A simple polygon always has two ears.
+std::vector<std::array<uint32_t, 3>> triangulate_convex(std::vector<uint32_t> v, const std::vector<QPoint>& pos)
+{
+    std::vector<std::array<uint32_t, 3>> out;
+    const size_t n0 = v.size();
+    if (n0 < 3) return out;
+    constexpr double eps_tc = std::numeric_limits<double>::epsilon();
+    std::vector<Eigen::Vector3d> dv(n0);
+    for (size_t i = 0; i < n0; ++i) dv[i] = to_d(pos[v[i]]);
+
+    Eigen::Vector3d dN = Eigen::Vector3d::Zero();
+    double n_err = 0.0;
+    for (size_t i = 0; i < n0; ++i) {
+        const Eigen::Vector3d& p = dv[i];
+        const Eigen::Vector3d& q = dv[(i + 1) % n0];
+        const Eigen::Vector3d cr = p.cross(q);
+        dN += cr;
+        const double M = std::max(p.cwiseAbs().maxCoeff(), q.cwiseAbs().maxCoeff());
+        n_err +=
+            16.0 * eps_tc * M * M + 4.0 * eps_tc * double(n0) * cr.cwiseAbs().maxCoeff() + 1e-290;
+    }
+    int k = 0;
+    for (int d = 1; d < 3; ++d) {
+        if (std::abs(dN[d]) > std::abs(dN[k])) k = d;
+    }
+    int s = 0;
+    double other_max = 0.0;
+    for (int d = 0; d < 3; ++d) {
+        if (d != k) other_max = std::max(other_max, std::abs(dN[d]) + n_err);
+    }
+    if (std::abs(dN[k]) - n_err > other_max && std::abs(dN[k]) > 2.0 * n_err) {
+        s = dN[k] > 0.0 ? 1 : -1;
+    } else {
+        Rat N[3] = {Rat(0.), Rat(0.), Rat(0.)};
+        for (size_t i = 0; i < n0; ++i) {
+            const QPoint& p = pos[v[i]];
+            const QPoint& q = pos[v[(i + 1) % n0]];
+            N[0] = N[0] + (p[1] * q[2] - p[2] * q[1]);
+            N[1] = N[1] + (p[2] * q[0] - p[0] * q[2]);
+            N[2] = N[2] + (p[0] * q[1] - p[1] * q[0]);
+        }
+        k = 0;
+        for (int d = 1; d < 3; ++d) {
+            if (abs(N[d]) > abs(N[k])) k = d;
+        }
+        s = N[k].get_sign();
+        if (s == 0) return out;
+    }
+    const int u = (k + 1) % 3, w2 = (k + 2) % 3;
+    struct TcMpz
+    {
+        mpz_t z[8];
+        TcMpz()
+        {
+            for (auto& x : z) mpz_init(x);
+        }
+        ~TcMpz()
+        {
+            for (auto& x : z) mpz_clear(x);
+        }
+    } sc;
+    const auto diff_num = [](mpz_t dst, const Rat& b, const Rat& a) {
+        mpz_mul(dst, mpq_numref(b.value), mpq_denref(a.value));
+        mpz_submul(dst, mpq_numref(a.value), mpq_denref(b.value));
+    };
+    const auto turn = [&](const size_t ia, const size_t ib, const size_t ic) -> int {
+        const Eigen::Vector3d &dA = dv[ia], &dB = dv[ib], &dC = dv[ic];
+        const double ux = dB[u] - dA[u], uy = dB[w2] - dA[w2];
+        const double vx = dC[u] - dA[u], vy = dC[w2] - dA[w2];
+        const double cr = double(s) * (ux * vy - uy * vx);
+        const double M = std::max(
+            {dA.cwiseAbs().maxCoeff(), dB.cwiseAbs().maxCoeff(), dC.cwiseAbs().maxCoeff()});
+        const double un = std::hypot(ux, uy), vn = std::hypot(vx, vy);
+        const double tol = 32.0 * eps_tc * (un * vn + M * (un + vn)) + 1e-285;
+        if (cr > tol) return 1;
+        if (cr < -tol) return -1;
+        const QPoint &A = pos[v[ia]], &B = pos[v[ib]], &C = pos[v[ic]];
+        diff_num(sc.z[0], B[u], A[u]);
+        diff_num(sc.z[1], C[w2], A[w2]);
+        diff_num(sc.z[2], B[w2], A[w2]);
+        diff_num(sc.z[3], C[u], A[u]);
+        mpz_mul(sc.z[4], sc.z[0], sc.z[1]);
+        mpz_mul(sc.z[5], mpq_denref(B[w2].value), mpq_denref(C[u].value));
+        mpz_mul(sc.z[6], sc.z[4], sc.z[5]);
+        mpz_mul(sc.z[4], sc.z[2], sc.z[3]);
+        mpz_mul(sc.z[5], mpq_denref(B[u].value), mpq_denref(C[w2].value));
+        mpz_mul(sc.z[7], sc.z[4], sc.z[5]);
+        const int cmp = mpz_cmp(sc.z[6], sc.z[7]);
+        return s * (cmp > 0 ? 1 : (cmp < 0 ? -1 : 0));
+    };
+    std::vector<size_t> lv(n0);
+    for (size_t i = 0; i < n0; ++i) lv[i] = i;
+    while (lv.size() > 3) {
+        const size_t n = lv.size();
+        size_t best = n;
+        for (size_t i = 0; i < n; ++i) {
+            if (best != n && v[lv[i]] >= v[lv[best]]) continue;
+            const size_t ia = lv[(i + n - 1) % n], ib = lv[i], ic = lv[(i + 1) % n];
+            const uint32_t a = v[ia], b = v[ib], c = v[ic];
+            if (turn(ia, ib, ic) <= 0) continue;
+            bool clear = true;
+            for (size_t j = 0; j < n && clear; ++j) {
+                const size_t ix = lv[j];
+                const uint32_t x = v[ix];
+                if (x == a || x == b || x == c) continue;
+                clear = !(turn(ia, ib, ix) >= 0 && turn(ib, ic, ix) >= 0 && turn(ic, ia, ix) >= 0);
+            }
+            if (!clear) continue;
+            best = i;
+        }
+        if (best == n) break;
+        out.push_back({{v[lv[(best + n - 1) % n]], v[lv[best]], v[lv[(best + 1) % n]]}});
+        lv.erase(lv.begin() + long(best));
+    }
+    if (lv.size() == 3) {
+        if (turn(lv[0], lv[1], lv[2]) > 0) out.push_back({{v[lv[0]], v[lv[1]], v[lv[2]]}});
+    } else if (lv.size() > 3) {
+        for (size_t i = 1; i + 1 < lv.size(); ++i) {
+            if (!collinear(pos[v[lv[0]]], pos[v[lv[i]]], pos[v[lv[i + 1]]])) {
+                out.push_back({{v[lv[0]], v[lv[i]], v[lv[i + 1]]}});
+            }
+        }
+    }
+    return out;
+}
+
+} // namespace
+
+VolumeSurfaceMesh VolumeMap::surfaces_to_output(const VolumeSurfaceMesh& s, VolumeSurfaceStats* stats) const
+{
+    return map_surfaces(s, true, stats);
+}
+
+VolumeSurfaceMesh VolumeMap::surfaces_to_input(const VolumeSurfaceMesh& s, VolumeSurfaceStats* stats) const
+{
+    return map_surfaces(s, false, stats);
+}
+
+VolumeSurfaceMesh
+VolumeMap::map_surfaces(const VolumeSurfaceMesh& in, const bool forward, VolumeSurfaceStats* stats_out) const
+{
+    const auto t_start = std::chrono::steady_clock::now();
+    VolumeSurfaceStats st;
+    st.vertices_in = in.vertices.size();
+    st.triangles_in = in.triangles.size();
+    std::vector<ExactPoint> pos;
+    std::vector<Eigen::Vector3d> pos_d;
+    pos.reserve(in.vertices.size());
+    pos_d.reserve(in.vertices.size());
+    std::vector<uint32_t> in_rep(in.vertices.size(), 0);
+    {
+        std::unordered_map<QPoint, uint32_t, QPointHash, QPointEq> in_canon;
+        in_canon.reserve(in.vertices.size());
+        for (size_t i = 0; i < in.vertices.size(); ++i) {
+            ExactPoint x = exact_of(in.vertices[i]);
+            const auto [it, fresh] = in_canon.emplace(x, uint32_t(pos.size()));
+            if (fresh) {
+                pos_d.push_back(to_d(x));
+                pos.push_back(std::move(x));
+            }
+            in_rep[i] = it->second;
+        }
+    }
+    struct Poly
+    {
+        std::vector<uint32_t> v;
+        uint32_t sheet = 0, region = VolumePoint::kAnyRegion;
+        uint64_t affine_tag = 0;
+        bool alive = true;
+        Eigen::Vector3d lo, hi;
+    };
+    std::vector<Poly> polys;
+    // a grid over the operations' boxes, as map() finds points with
+    Eigen::Vector3d surf_lo = m_grid_lo, surf_hi = m_grid_hi;
+    for (const auto& vp : in.vertices) {
+        if (vp.position.allFinite()) {
+            surf_lo = surf_lo.cwiseMin(vp.position);
+            surf_hi = surf_hi.cwiseMax(vp.position);
+        }
+    }
+    const Eigen::Vector3d surf_span = (surf_hi - surf_lo).cwiseMax(1.0);
+    surf_lo -= 2.0 * surf_span;
+    surf_hi += 2.0 * surf_span;
+    const double h = std::max(
+        {m_grid_cell / 4.0, (m_grid_hi - m_grid_lo).maxCoeff() / 256.0, 1e-300});
+    const auto key = [&](const Eigen::Vector3d& x) {
+        std::array<int64_t, 3> k;
+        for (int d = 0; d < 3; ++d) k[d] = int64_t(std::floor((x[d] - m_grid_lo[d]) / h));
+        return k;
+    };
+    struct KeyHash
+    {
+        size_t operator()(const std::array<int64_t, 3>& k) const
+        {
+            return size_t(k[0] * 73856093) ^ size_t(k[1] * 19349663) ^ size_t(k[2] * 83492791);
+        }
+    };
+    std::unordered_map<std::array<int64_t, 3>, std::vector<uint32_t>, KeyHash> grid;
+    const auto k_lo = key(surf_lo), k_hi = key(surf_hi);
+    const auto insert = [&](const uint32_t id) {
+        Poly& P = polys[id];
+        P.lo = Eigen::Vector3d::Constant(std::numeric_limits<double>::infinity());
+        P.hi = -P.lo;
+        for (const uint32_t v : P.v) {
+            const Eigen::Vector3d& d = pos_d[v];
+            P.lo = P.lo.cwiseMin(d);
+            P.hi = P.hi.cwiseMax(d);
+        }
+        auto a = key(P.lo), b = key(P.hi);
+        for (int d = 0; d < 3; ++d) {
+            a[d] = std::max(a[d], k_lo[d]);
+            b[d] = std::min(b[d], k_hi[d]);
+        }
+        for (int64_t x = a[0]; x <= b[0]; ++x) {
+            for (int64_t y = a[1]; y <= b[1]; ++y) {
+                for (int64_t z = a[2]; z <= b[2]; ++z) grid[{{x, y, z}}].push_back(id);
+            }
+        }
+    };
+    uint64_t next_affine_tag = 1;
+    for (const auto& t : in.triangles) {
+        const uint32_t a = in_rep[t.v[0]], b = in_rep[t.v[1]], c = in_rep[t.v[2]];
+        if (a == b || b == c || c == a || collinear(pos[a], pos[b], pos[c])) continue;
+        Poly P;
+        P.v = {a, b, c};
+        P.sheet = t.sheet;
+        P.region = t.region;
+        P.affine_tag = next_affine_tag++;
+        polys.push_back(std::move(P));
+        insert(uint32_t(polys.size() - 1));
+    }
+    const size_t n_edits = m_volume.edits.size();
+    size_t alive_polys = polys.size();
+    std::vector<uint32_t> seen_stamp;
+    uint32_t cur_stamp = 0;
+    const auto next_stamp = [&]() {
+        if (++cur_stamp == 0) {
+            std::fill(seen_stamp.begin(), seen_stamp.end(), 0);
+            cur_stamp = 1;
+        }
+        if (seen_stamp.size() < polys.size()) seen_stamp.resize(polys.size(), 0);
+    };
+    for (size_t step = 0; step < n_edits; ++step) {
+        const size_t k = forward ? step : n_edits - 1 - step;
+        if (step % 1000 == 0 && step > 0) {
+            alive_polys = 0;
+            for (const Poly& P : polys) alive_polys += P.alive;
+            logger().info(
+                "surfaces: operation {} of {}, {} polygons, {} vertices, {:.1f}s",
+                step,
+                n_edits,
+                alive_polys,
+                pos.size(),
+                std::chrono::duration<double>(std::chrono::steady_clock::now() - t_start).count());
+        }
+        const auto& [blo, bhi] = m_boxes[k];
+        // the polygons whose box meets the operation's
+        // grid lookups padded past boxes_meet's own pad, so a point a rounding off a cell's side
+        // still finds the polygons registered in the cell next to it
+        const auto grid_pad = [](const Eigen::Vector3d& x) {
+            return Eigen::Vector3d::Constant(std::ldexp(std::max(1.0, x.cwiseAbs().maxCoeff()), -38));
+        };
+        std::vector<uint32_t> cand;
+        {
+            next_stamp();
+            auto a = key(blo - grid_pad(blo)), b = key(bhi + grid_pad(bhi));
+            for (int d = 0; d < 3; ++d) {
+                a[d] = std::max(a[d], k_lo[d]);
+                b[d] = std::min(b[d], k_hi[d]);
+            }
+            for (int64_t x = a[0]; x <= b[0]; ++x) {
+                for (int64_t y = a[1]; y <= b[1]; ++y) {
+                    for (int64_t z = a[2]; z <= b[2]; ++z) {
+                        const auto it = grid.find({{x, y, z}});
+                        if (it == grid.end()) continue;
+                        auto& bucket = it->second;
+                        size_t dead = 0;
+                        for (const uint32_t id : bucket) dead += !polys[id].alive;
+                        if (2 * dead > bucket.size()) {
+                            bucket.erase(
+                                std::remove_if(
+                                    bucket.begin(),
+                                    bucket.end(),
+                                    [&](const uint32_t id) { return !polys[id].alive; }),
+                                bucket.end());
+                        }
+                        for (const uint32_t id : bucket) {
+                            if (!polys[id].alive || seen_stamp[id] == cur_stamp) continue;
+                            seen_stamp[id] = cur_stamp;
+                            if (!boxes_meet({polys[id].lo, polys[id].hi}, {blo, bhi})) continue;
+                            cand.push_back(id);
+                        }
+                    }
+                }
+            }
+        }
+        if (cand.empty()) continue;
+        const auto& e = m_volume.edits[k];
+        std::vector<uint32_t> regions_after;
+        const Tets tets_after = e.tets_after(&regions_after);
+        const EditGeometry geo(e);
+        const int s1 = forward ? 0 : 1, s2 = 1 - s1;
+        const Tets& T1 = forward ? e.tets : tets_after;
+        const std::vector<uint32_t>& R1 = forward ? e.regions : regions_after;
+        const Tets& T2 = forward ? tets_after : e.tets;
+        const std::vector<uint32_t>& R2 = forward ? regions_after : e.regions;
+        if (T1.empty()) continue;
+
+        std::vector<std::pair<Eigen::Vector3d, Eigen::Vector3d>> tbox(T1.size());
+        for (size_t q = 0; q < T1.size(); ++q) {
+            std::vector<PieceVertex> c;
+            c.reserve(4);
+            for (const Vid v : T1[q]) c.push_back(PieceVertex{0, QBary{}, geo.Xq[s1][v]});
+            tbox[q] = box_of(c);
+        }
+        bool any_box = false;
+        for (const uint32_t pid : cand) {
+            const std::pair<Eigen::Vector3d, Eigen::Vector3d> pbox{polys[pid].lo, polys[pid].hi};
+            for (size_t q = 0; q < T1.size(); ++q) {
+                if (boxes_meet(pbox, tbox[q])) {
+                    any_box = true;
+                    break;
+                }
+            }
+            if (any_box) break;
+        }
+        if (!any_box) continue;
+
+        const auto om = op(k);
+        if (!om) {
+            ++st.ops_failed;
+            continue;
+        }
+        std::map<Tet, uint32_t> region_after;
+        for (size_t t = 0; t < T2.size(); ++t) region_after[sorted(T2[t])] = R2[t];
+
+        bool multi_region = false;
+        for (size_t q = 1; q < R1.size(); ++q) {
+            if (R1[q] != R1[0]) {
+                multi_region = true;
+                break;
+            }
+        }
+        PieceContext ctx;
+        ctx.next_id = uint32_t(pos.size());
+        for (const uint32_t pid : cand) {
+            for (const uint32_t v : polys[pid].v) ctx.seed(&e, 0, pos[v], v);
+        }
+        const auto name0 = [&](const PieceVertex& v) { return ctx.id_of(&e, 0, v.x); };
+        const auto no_name = [](const PieceVertex&) { return uint32_t(0); };
+        struct Rest
+        {
+            uint32_t poly;
+            std::vector<std::vector<PieceVertex>> parts;
+        };
+        struct DirectPiece
+        {
+            std::vector<uint32_t> ids;
+            uint32_t sheet = 0, region = 0;
+            uint64_t affine_tag = 0;
+        };
+        std::map<std::pair<uint64_t, size_t>, uint64_t> cone_tag;
+        const auto get_cone_tag = [&](const uint64_t base_tag, const size_t ci) {
+            const auto [it, fresh] = cone_tag.emplace(std::make_pair(base_tag, ci), next_affine_tag);
+            if (fresh) ++next_affine_tag;
+            return it->second;
+        };
+        std::vector<Piece> pieces;
+        std::vector<DirectPiece> direct_pieces;
+        std::vector<Rest> rests;
+        std::unordered_map<uint32_t, ExactPoint> fpos;
+        std::unordered_map<uint32_t, std::pair<Tet, QBary>> where;
+
+        // Direct cone partitioning: when every pair of the operation is a real radial pair on the
+        // history's own exact positions (with disjoint patch domains), the radial map is affine on
+        // each boundary-cell cone (s1, P0, P1, P2) -> (s2, Y0, Y1, Y2) and the exact identity on
+        // every fixed face cone with s1 == s2 and stationary corners -- completely independent of
+        // S1's and S2's internal mesh tetrahedra. Partitioning polygons directly against only the
+        // non-identity 3D cones avoids slicing across S1 and S2 mesh tets.
+        struct ConeTet
+        {
+            std::array<QPoint, 4> c;
+            std::array<QPoint, 4> img;
+            QTetFrame frame;
+            uint32_t reg = 0;
+            std::pair<Eigen::Vector3d, Eigen::Vector3d> box;
+        };
+        struct WholeCone
+        {
+            std::array<QPoint, 4> c;
+            std::pair<Eigen::Vector3d, Eigen::Vector3d> box;
+        };
+        std::vector<ConeTet> cone_tets;
+        std::vector<WholeCone> whole_cones;
+        Eigen::Vector3d cones_lo = Eigen::Vector3d::Constant(std::numeric_limits<double>::infinity());
+        Eigen::Vector3d cones_hi = -cones_lo;
+        bool direct_radial = om->rename.empty() && !om->pairs.empty();
+        if (direct_radial) {
+            std::map<Tet, uint32_t> region_before;
+            for (size_t q = 0; q < T1.size(); ++q) region_before[sorted(T1[q])] = R1[q];
+            for (size_t q = 0; q < T1.size() && direct_radial; ++q) {
+                int n_has = 0;
+                for (const auto& pr : om->pairs) n_has += pr->has(T1[q], forward);
+                if (n_has > 1) {
+                    direct_radial = false;
+                    break;
+                }
+                if (n_has == 0) {
+                    for (const Vid v : T1[q]) {
+                        if (!geo.stays(v)) direct_radial = false;
+                    }
+                    const auto it_a = region_after.find(sorted(T1[q]));
+                    if (it_a == region_after.end() || it_a->second != R1[q]) direct_radial = false;
+                }
+            }
+            const auto qpoint_less = [](const QPoint& a, const QPoint& b) {
+                if (!(a[0] == b[0])) return a[0] < b[0];
+                if (!(a[1] == b[1])) return a[1] < b[1];
+                return a[2] < b[2];
+            };
+            for (const auto& pr : om->pairs) {
+                if (!direct_radial) break;
+                const auto* rp = dynamic_cast<const RadialPair*>(pr.get());
+                if (!rp || !rp->real) {
+                    direct_radial = false;
+                    break;
+                }
+                const StarPatch& S1 = forward ? *rp->Sb : *rp->Sa;
+                const StarPatch& S2 = forward ? *rp->Sa : *rp->Sb;
+                if (S1.tets().empty() || S2.tets().empty()) {
+                    direct_radial = false;
+                    break;
+                }
+                std::optional<uint32_t> pair_reg;
+                for (const Tet& t : S1.tets()) {
+                    const auto it_b = region_before.find(sorted(t));
+                    if (it_b == region_before.end()) {
+                        direct_radial = false;
+                        break;
+                    }
+                    if (!pair_reg) {
+                        pair_reg = it_b->second;
+                    } else if (*pair_reg != it_b->second) {
+                        direct_radial = false;
+                        break;
+                    }
+                    for (const Vid v : t) {
+                        if (v >= geo.Xq[s1].size() || !QPointEq()(S1.exact(v), geo.Xq[s1][v])) {
+                            direct_radial = false;
+                            break;
+                        }
+                    }
+                    if (!direct_radial) break;
+                }
+                if (!direct_radial || !pair_reg) {
+                    direct_radial = false;
+                    break;
+                }
+                for (const Tet& t2 : S2.tets()) {
+                    const auto it_a = region_after.find(sorted(t2));
+                    if (it_a == region_after.end() || it_a->second != *pair_reg) {
+                        direct_radial = false;
+                        break;
+                    }
+                    for (const Vid v : t2) {
+                        if (v >= geo.Xq[s2].size() || !QPointEq()(S2.exact(v), geo.Xq[s2][v])) {
+                            direct_radial = false;
+                            break;
+                        }
+                    }
+                    if (!direct_radial) break;
+                }
+                if (!direct_radial) break;
+
+                const QPoint& s1_c = S1.exact_centre();
+                const QPoint& s2_c = S2.exact_centre();
+                const bool same_c = QPointEq()(s1_c, s2_c);
+                for (const Tri& f : S1.faces()) {
+                    if (!direct_radial) break;
+                    const bool is_fixed = rp->fixed.count(f) > 0;
+                    if (!is_fixed && !rp->cap.q) {
+                        direct_radial = false;
+                        break;
+                    }
+                    if (is_fixed && same_c &&
+                        QPointEq()(S1.exact(f[0]), S2.exact(f[0])) &&
+                        QPointEq()(S1.exact(f[1]), S2.exact(f[1])) &&
+                        QPointEq()(S1.exact(f[2]), S2.exact(f[2]))) {
+                        continue;
+                    }
+                    const std::array<QPoint, 3> f1_q = {
+                        {S1.exact(f[0]), S1.exact(f[1]), S1.exact(f[2])}};
+                    const std::array<const QPoint*, 3> f1_p = {{&f1_q[0], &f1_q[1], &f1_q[2]}};
+                    std::array<QPoint, 3> f2_q;
+                    std::array<const QPoint*, 3> f2_p;
+                    if (is_fixed) {
+                        f2_q = {{S2.exact(f[0]), S2.exact(f[1]), S2.exact(f[2])}};
+                        f2_p = {{&f2_q[0], &f2_q[1], &f2_q[2]}};
+                    }
+                    const auto eval_face = [&](const QW& w) -> QPoint {
+                        if (is_fixed) return q_combine(w, f2_p);
+                        const auto [g, w2] = rp->cap.q(f, w, forward);
+                        std::array<QPoint, 3> qc;
+                        std::array<const QPoint*, 3> qp;
+                        QW qw;
+                        for (int k2 = 0; k2 < 3; ++k2) {
+                            qc[k2] = S2.exact(g[k2]);
+                            qp[k2] = &qc[k2];
+                            qw[k2] = w2[k2].get_sign() < 0 ? Rat(0.) : w2[k2];
+                        }
+                        return q_combine(qw, qp);
+                    };
+                    const size_t first_ci = cone_tets.size();
+                    std::vector<std::vector<QW>> polys_2d;
+                    try {
+                        if (!is_fixed && rp->cap.cells) {
+                            polys_2d = rp->cap.cells(f, forward);
+                        } else {
+                            polys_2d.push_back({
+                                QW{{Rat(1.), Rat(0.), Rat(0.)}},
+                                QW{{Rat(0.), Rat(1.), Rat(0.)}},
+                                QW{{Rat(0.), Rat(0.), Rat(1.)}}});
+                        }
+                        for (const auto& poly2 : polys_2d) {
+                            std::vector<QW> clean_w;
+                            std::vector<QPoint> P_vec, Y_vec;
+                            clean_w.reserve(poly2.size());
+                            P_vec.reserve(poly2.size());
+                            Y_vec.reserve(poly2.size());
+                            for (size_t m = 0; m < poly2.size(); ++m) {
+                                const QPoint Pm = q_combine(poly2[m], f1_p);
+                                if (!P_vec.empty() && QPointEq()(P_vec.back(), Pm)) continue;
+                                P_vec.push_back(Pm);
+                                Y_vec.push_back(eval_face(poly2[m]));
+                                clean_w.push_back(poly2[m]);
+                            }
+                            while (P_vec.size() > 1 && QPointEq()(P_vec.front(), P_vec.back())) {
+                                P_vec.pop_back();
+                                Y_vec.pop_back();
+                                clean_w.pop_back();
+                            }
+                            if (P_vec.size() < 3) continue;
+                            std::vector<std::array<uint32_t, 3>> tris;
+                            if (P_vec.size() == 3) {
+                                if (!collinear(P_vec[0], P_vec[1], P_vec[2])) {
+                                    tris.push_back({{0, 1, 2}});
+                                }
+                            } else {
+                                std::vector<uint32_t> order(P_vec.size());
+                                for (size_t m = 0; m < P_vec.size(); ++m) order[m] = uint32_t(m);
+                                std::sort(
+                                    order.begin(),
+                                    order.end(),
+                                    [&](uint32_t a, uint32_t b) {
+                                        return qpoint_less(P_vec[a], P_vec[b]);
+                                    });
+                                std::vector<uint32_t> rank_of(P_vec.size());
+                                std::vector<QPoint> rank_pos(P_vec.size());
+                                for (size_t r = 0; r < P_vec.size(); ++r) {
+                                    rank_of[order[r]] = uint32_t(r);
+                                    rank_pos[r] = P_vec[order[r]];
+                                }
+                                std::vector<uint32_t> loop(P_vec.size());
+                                for (size_t m = 0; m < P_vec.size(); ++m) loop[m] = rank_of[m];
+                                for (const auto& t2 : triangulate_convex(std::move(loop), rank_pos)) {
+                                    tris.push_back({{order[t2[0]], order[t2[1]], order[t2[2]]}});
+                                }
+                            }
+                            const Rat third = Rat(1.) / Rat(3.);
+                            for (const auto& tri : tris) {
+                                if (!is_fixed) {
+                                    QW w_mid;
+                                    for (int c2 = 0; c2 < 3; ++c2) {
+                                        w_mid[c2] = (clean_w[tri[0]][c2] + clean_w[tri[1]][c2] +
+                                                     clean_w[tri[2]][c2]) *
+                                                    third;
+                                    }
+                                    const QPoint Y_mid = eval_face(w_mid);
+                                    QPoint Y_avg;
+                                    for (int d = 0; d < 3; ++d) {
+                                        Y_avg[d] = (Y_vec[tri[0]][d] + Y_vec[tri[1]][d] +
+                                                    Y_vec[tri[2]][d]) *
+                                                   third;
+                                    }
+                                    if (!QPointEq()(Y_mid, Y_avg)) {
+                                        direct_radial = false;
+                                        break;
+                                    }
+                                }
+                                ConeTet ct;
+                                ct.c = {{s1_c, P_vec[tri[0]], P_vec[tri[1]], P_vec[tri[2]]}};
+                                ct.img = {{s2_c, Y_vec[tri[0]], Y_vec[tri[1]], Y_vec[tri[2]]}};
+                                ct.frame = q_frame(ct.c[0], ct.c[1], ct.c[2], ct.c[3]);
+                                if (ct.frame.flat ||
+                                    exact_det_sign(
+                                        ct.img[0], ct.img[1], ct.img[2], ct.img[3]) == 0) {
+                                    direct_radial = false;
+                                    break;
+                                }
+                                ct.reg = *pair_reg;
+                                std::vector<PieceVertex> cv;
+                                cv.reserve(4);
+                                for (const auto& x : ct.c) cv.push_back(PieceVertex{0, QBary{}, x});
+                                ct.box = box_of(cv);
+                                cones_lo = cones_lo.cwiseMin(ct.box.first);
+                                cones_hi = cones_hi.cwiseMax(ct.box.second);
+                                cone_tets.push_back(std::move(ct));
+                            }
+                            if (!direct_radial) break;
+                        }
+                        if (direct_radial && cone_tets.size() > first_ci) {
+                            const Rat full_abs = abs(qdet(s1_c, f1_q[0], f1_q[1], f1_q[2]));
+                            Rat sum_abs(0.);
+                            for (size_t ci = first_ci; ci < cone_tets.size(); ++ci) {
+                                sum_abs = sum_abs + abs(qdet(
+                                                        cone_tets[ci].c[0],
+                                                        cone_tets[ci].c[1],
+                                                        cone_tets[ci].c[2],
+                                                        cone_tets[ci].c[3]));
+                            }
+                            if (sum_abs == full_abs) {
+                                WholeCone wc;
+                                wc.c = {{s1_c, f1_q[0], f1_q[1], f1_q[2]}};
+                                std::vector<PieceVertex> wv = {
+                                    PieceVertex{0, QBary{}, wc.c[0]},
+                                    PieceVertex{0, QBary{}, wc.c[1]},
+                                    PieceVertex{0, QBary{}, wc.c[2]},
+                                    PieceVertex{0, QBary{}, wc.c[3]}};
+                                wc.box = box_of(wv);
+                                whole_cones.push_back(std::move(wc));
+                            } else {
+                                for (size_t ci = first_ci; ci < cone_tets.size(); ++ci) {
+                                    whole_cones.push_back(
+                                        WholeCone{cone_tets[ci].c, cone_tets[ci].box});
+                                }
+                            }
+                        }
+                    } catch (const Fail&) {
+                        direct_radial = false;
+                        break;
+                    }
+                }
+            }
+        }
+
+        if (direct_radial) {
+            if (cone_tets.empty()) continue;
+
+            // Build a single-pass star-shaped BoundaryFrustum exterior partition of the union of
+            // `whole_cones` (cancelling both internal cap-cell splits and shared surface/link
+            // walls), so `rem` never slices exterior polygons by internal cone planes.
+            struct ConeFrustum
+            {
+                std::array<uint32_t, 3> f;
+                int out_sgn = 0;
+                std::array<int, 3> cone_sg = {{0, 0, 0}};
+                std::pair<Eigen::Vector3d, Eigen::Vector3d> f_box;
+            };
+            std::vector<QPoint> wv_pos;
+            std::unordered_map<QPoint, uint32_t, QPointHash, QPointEq> wv_id;
+            const auto get_wvid = [&](const QPoint& x) {
+                const auto [it, fresh] = wv_id.emplace(x, uint32_t(wv_pos.size()));
+                if (fresh) wv_pos.push_back(x);
+                return it->second;
+            };
+            struct WFaceRec
+            {
+                std::array<uint32_t, 3> f;
+                uint32_t opp = 0;
+                int count = 0;
+            };
+            std::map<std::array<uint32_t, 3>, WFaceRec> wfmap;
+            for (const WholeCone& wc : whole_cones) {
+                const std::array<uint32_t, 4> wt = {
+                    {get_wvid(wc.c[0]), get_wvid(wc.c[1]), get_wvid(wc.c[2]), get_wvid(wc.c[3])}};
+                for (int c = 0; c < 4; ++c) {
+                    std::array<uint32_t, 3> f = {
+                        {wt[(c + 1) % 4], wt[(c + 2) % 4], wt[(c + 3) % 4]}};
+                    std::sort(f.begin(), f.end());
+                    auto& rec = wfmap[f];
+                    rec.f = f;
+                    rec.opp = wt[c];
+                    ++rec.count;
+                }
+            }
+            std::vector<std::pair<std::array<uint32_t, 3>, int>> wbfaces;
+            std::map<std::pair<uint32_t, uint32_t>, std::vector<size_t>> wedge_faces;
+            std::set<uint32_t> wbverts;
+            for (const auto& [f, rec] : wfmap) {
+                if (rec.count != 1) continue;
+                const int in_s = exact_det_sign(
+                    wv_pos[f[0]], wv_pos[f[1]], wv_pos[f[2]], wv_pos[rec.opp]);
+                if (in_s == 0) {
+                    wbfaces.clear();
+                    break;
+                }
+                const size_t idx = wbfaces.size();
+                wbfaces.emplace_back(f, -in_s);
+                for (int e_i = 0; e_i < 3; ++e_i) {
+                    uint32_t u = f[e_i], v = f[(e_i + 1) % 3];
+                    if (u > v) std::swap(u, v);
+                    wedge_faces[{u, v}].push_back(idx);
+                    wbverts.insert(f[e_i]);
+                }
+            }
+            bool wclosed = !wbfaces.empty();
+            for (const auto& [edge, inc] : wedge_faces) {
+                if (inc.size() != 2) {
+                    wclosed = false;
+                    break;
+                }
+            }
+            if (wclosed) {
+                std::vector<char> vis(wbfaces.size(), 0);
+                std::vector<size_t> st_bfs = {0};
+                vis[0] = 1;
+                size_t reached = 0;
+                while (!st_bfs.empty()) {
+                    const size_t u = st_bfs.back();
+                    st_bfs.pop_back();
+                    ++reached;
+                    const auto& f = wbfaces[u].first;
+                    for (int e_i = 0; e_i < 3; ++e_i) {
+                        uint32_t a = f[e_i], b = f[(e_i + 1) % 3];
+                        if (a > b) std::swap(a, b);
+                        for (const size_t nb : wedge_faces[{a, b}]) {
+                            if (!vis[nb]) {
+                                vis[nb] = 1;
+                                st_bfs.push_back(nb);
+                            }
+                        }
+                    }
+                }
+                if (reached != wbfaces.size()) wclosed = false;
+            }
+            bool cone_star = false;
+            QPoint cone_centre;
+            Eigen::Vector3d cone_centre_d = Eigen::Vector3d::Zero();
+            std::vector<ConeFrustum> cone_frustums;
+            if (wclosed) {
+                std::vector<QPoint> cands;
+                for (const Vid v : e.op_vertices) {
+                    if (v < geo.Xq[s1].size()) cands.push_back(geo.Xq[s1][v]);
+                }
+                if (e.op_vertices.size() >= 2 && e.op_vertices[0] < geo.Xq[s1].size() &&
+                    e.op_vertices[1] < geo.Xq[s1].size()) {
+                    QPoint mid;
+                    for (int d = 0; d < 3; ++d) {
+                        mid[d] = (geo.Xq[s1][e.op_vertices[0]][d] +
+                                  geo.Xq[s1][e.op_vertices[1]][d]) *
+                                 Rat(0.5);
+                    }
+                    cands.push_back(std::move(mid));
+                }
+                for (const auto& pr : om->pairs) {
+                    const auto* rp = static_cast<const RadialPair*>(pr.get());
+                    const QPoint& sc = (forward ? rp->Sb : rp->Sa)->exact_centre();
+                    cands.push_back(sc);
+                    for (const Vid v : e.op_vertices) {
+                        if (v < geo.Xq[s1].size()) {
+                            QPoint mid;
+                            for (int d = 0; d < 3; ++d) {
+                                mid[d] = (sc[d] + geo.Xq[s1][v][d]) * Rat(0.5);
+                            }
+                            cands.push_back(std::move(mid));
+                        }
+                    }
+                }
+                if (!wbverts.empty()) {
+                    QPoint avg = {{Rat(0.), Rat(0.), Rat(0.)}};
+                    for (const uint32_t v : wbverts) {
+                        for (int d = 0; d < 3; ++d) avg[d] = avg[d] + wv_pos[v][d];
+                    }
+                    const Rat inv(1.0 / double(wbverts.size()));
+                    for (int d = 0; d < 3; ++d) avg[d] = avg[d] * inv;
+                    cands.push_back(std::move(avg));
+                }
+                const Rat third = Rat(1.) / Rat(3.);
+                for (const QPoint& o : cands) {
+                    bool sees_all = true;
+                    for (const auto& [f, out_sgn] : wbfaces) {
+                        if (exact_det_sign(wv_pos[f[0]], wv_pos[f[1]], wv_pos[f[2]], o) !=
+                            -out_sgn) {
+                            sees_all = false;
+                            break;
+                        }
+                    }
+                    if (!sees_all) continue;
+                    cone_star = true;
+                    cone_centre = o;
+                    cone_centre_d = to_d(o);
+                    cone_frustums.reserve(wbfaces.size());
+                    for (const auto& [f, out_sgn] : wbfaces) {
+                        ConeFrustum bf;
+                        bf.f = f;
+                        bf.out_sgn = out_sgn;
+                        QPoint fmid;
+                        for (int d = 0; d < 3; ++d) {
+                            fmid[d] =
+                                (wv_pos[f[0]][d] + wv_pos[f[1]][d] + wv_pos[f[2]][d]) * third;
+                        }
+                        for (int e_i = 0; e_i < 3; ++e_i) {
+                            bf.cone_sg[e_i] = exact_det_sign(
+                                o, wv_pos[f[e_i]], wv_pos[f[(e_i + 1) % 3]], fmid);
+                        }
+                        std::vector<PieceVertex> fv = {
+                            PieceVertex{0, QBary{}, wv_pos[f[0]]},
+                            PieceVertex{0, QBary{}, wv_pos[f[1]]},
+                            PieceVertex{0, QBary{}, wv_pos[f[2]]}};
+                        bf.f_box = box_of(fv);
+                        cone_frustums.push_back(std::move(bf));
+                    }
+                    break;
+                }
+            }
+
+            const double cones_span = (cones_hi - cones_lo).maxCoeff();
+            for (const uint32_t pid : cand) {
+                const Poly& P = polys[pid];
+                if (!boxes_meet({P.lo, P.hi}, {cones_lo, cones_hi})) continue;
+                std::vector<PieceVertex> pv;
+                pv.reserve(P.v.size());
+                for (const uint32_t v : P.v) pv.push_back(PieceVertex{v, QBary{}, pos[v]});
+                const auto pbox = box_of(pv);
+                std::vector<size_t> hit_cones;
+                Eigen::Vector3d hit_lo =
+                    Eigen::Vector3d::Constant(std::numeric_limits<double>::infinity());
+                Eigen::Vector3d hit_hi = -hit_lo;
+                for (size_t ci = 0; ci < cone_tets.size(); ++ci) {
+                    const ConeTet& ct = cone_tets[ci];
+                    if (!boxes_meet(pbox, ct.box)) continue;
+                    const std::array<const QPoint*, 4> c = {
+                        {&ct.c[0], &ct.c[1], &ct.c[2], &ct.c[3]}};
+                    auto inside = clip_tet(pv, c, name0);
+                    if (inside.empty()) continue;
+                    const auto ibox = box_of(inside);
+                    hit_lo = hit_lo.cwiseMin(ibox.first);
+                    hit_hi = hit_hi.cwiseMax(ibox.second);
+                    hit_cones.push_back(ci);
+                    const std::array<const QPoint*, 4> ip = {
+                        {&ct.img[0], &ct.img[1], &ct.img[2], &ct.img[3]}};
+                    std::vector<uint32_t> ids;
+                    ids.reserve(inside.size());
+                    for (const auto& v : inside) {
+                        const QBary b = q_barycentric(ct.frame, v.x);
+                        ExactPoint Y = q_combine(b, ip);
+                        const auto it = fpos.find(v.id);
+                        if (it == fpos.end()) {
+                            fpos.emplace(v.id, std::move(Y));
+                        } else if (!QPointEq()(it->second, Y)) {
+                            ++st.inconsistent_vertices;
+                        }
+                        ids.push_back(v.id);
+                    }
+                    direct_pieces.push_back(
+                        DirectPiece{std::move(ids), P.sheet, ct.reg, get_cone_tag(P.affine_tag, ci)});
+                }
+                if (hit_cones.empty()) continue;
+
+                std::vector<std::vector<PieceVertex>> rem;
+                std::vector<PieceVertex> core = pv;
+                if ((pbox.second - pbox.first).maxCoeff() >
+                    8.0 * std::max(cones_span, 1e-30)) {
+                    const double scale = std::max(
+                        {1.0, hit_lo.cwiseAbs().maxCoeff(), hit_hi.cwiseAbs().maxCoeff()});
+                    const double peel_step = std::ldexp(
+                        1.0,
+                        int(std::floor(std::log2(std::max(cones_span * 0.5, scale * 1e-9)))));
+                    for (int d = 0; d < 3 && !core.empty(); ++d) {
+                        const double lo_cut = (std::floor(hit_lo[d] / peel_step) - 1.0) * peel_step;
+                        const double hi_cut = (std::ceil(hit_hi[d] / peel_step) + 1.0) * peel_step;
+                        const int u = (d + 1) % 3, w = (d + 2) % 3;
+                        const auto make_axis_plane = [&](const double val) {
+                            std::array<QPoint, 3> ax = {{
+                                {{Rat(0.), Rat(0.), Rat(0.)}},
+                                {{Rat(0.), Rat(0.), Rat(0.)}},
+                                {{Rat(0.), Rat(0.), Rat(0.)}}}};
+                            const Rat qv(val);
+                            ax[0][d] = qv;
+                            ax[1][d] = qv;
+                            ax[1][u] = Rat(1.);
+                            ax[2][d] = qv;
+                            ax[2][w] = Rat(1.);
+                            return ax;
+                        };
+                        if (pbox.first[d] < lo_cut) {
+                            const auto axP = make_axis_plane(lo_cut);
+                            auto out = clip_plane(core, axP[0], axP[1], axP[2], -1, name0);
+                            if (!out.empty()) rem.push_back(std::move(out));
+                            core = clip_plane(core, axP[0], axP[1], axP[2], 1, name0);
+                        }
+                        if (!core.empty() && pbox.second[d] > hi_cut) {
+                            const auto axP = make_axis_plane(hi_cut);
+                            auto out = clip_plane(core, axP[0], axP[1], axP[2], 1, name0);
+                            if (!out.empty()) rem.push_back(std::move(out));
+                            core = clip_plane(core, axP[0], axP[1], axP[2], -1, name0);
+                        }
+                    }
+                }
+                if (!core.empty()) {
+                    if (cone_star) {
+                        const auto cbox = box_of(core);
+                        const std::pair<Eigen::Vector3d, Eigen::Vector3d> pyr_box{
+                            cbox.first.cwiseMin(cone_centre_d),
+                            cbox.second.cwiseMax(cone_centre_d)};
+                        for (const ConeFrustum& bf : cone_frustums) {
+                            if (!boxes_meet(bf.f_box, pyr_box)) continue;
+                            auto sub = clip_plane(
+                                core,
+                                wv_pos[bf.f[0]],
+                                wv_pos[bf.f[1]],
+                                wv_pos[bf.f[2]],
+                                bf.out_sgn,
+                                name0);
+                            for (int e_i = 0; e_i < 3 && !sub.empty(); ++e_i) {
+                                if (bf.cone_sg[e_i] == 0) continue;
+                                sub = clip_plane(
+                                    sub,
+                                    cone_centre,
+                                    wv_pos[bf.f[e_i]],
+                                    wv_pos[bf.f[(e_i + 1) % 3]],
+                                    bf.cone_sg[e_i],
+                                    name0);
+                            }
+                            if (!sub.empty()) rem.push_back(std::move(sub));
+                        }
+                    } else {
+                        std::vector<std::vector<PieceVertex>> cur_rem = {std::move(core)};
+                        for (const WholeCone& wc : whole_cones) {
+                            if (!boxes_meet(pbox, wc.box)) continue;
+                            const std::array<const QPoint*, 4> c = {
+                                {&wc.c[0], &wc.c[1], &wc.c[2], &wc.c[3]}};
+                            std::vector<std::vector<PieceVertex>> next;
+                            for (auto& Q : cur_rem) {
+                                if (!boxes_meet(box_of(Q), wc.box) ||
+                                    clip_tet(Q, c, no_name).empty()) {
+                                    next.push_back(std::move(Q));
+                                    continue;
+                                }
+                                std::vector<PieceVertex> cur = Q;
+                                for (int f = 0; f < 4 && !cur.empty(); ++f) {
+                                    std::array<const QPoint*, 3> fc;
+                                    int m = 0;
+                                    for (int j = 0; j < 4; ++j) {
+                                        if (j != f) fc[m++] = c[j];
+                                    }
+                                    const int sg = exact_det_sign(*fc[0], *fc[1], *fc[2], *c[f]);
+                                    auto out = clip_plane(cur, *fc[0], *fc[1], *fc[2], -sg, name0);
+                                    if (!out.empty()) next.push_back(std::move(out));
+                                    cur = clip_plane(cur, *fc[0], *fc[1], *fc[2], sg, name0);
+                                }
+                            }
+                            cur_rem = std::move(next);
+                        }
+                        for (auto& Q : cur_rem) rem.push_back(std::move(Q));
+                    }
+                }
+                rests.push_back(Rest{pid, std::move(rem)});
+            }
+            if (rests.empty()) continue;
+            st.pieces_mapped += direct_pieces.size();
+            ++st.ops_touched;
+        } else {
+            // Where the operation moves nothing: radial pairs on the history's own positions with
+            // one centre are the identity on the cones over the faces they keep, at the same place
+            // before and after. Then a polygon that meets none of the moving pieces -- the cones
+            // over the other faces, and tets no pair maps whose corners move -- is left whole.
+            struct Moving
+            {
+                std::array<QPoint, 4> c;
+                std::pair<Eigen::Vector3d, Eigen::Vector3d> box;
+            };
+            std::vector<Moving> moving;
+            bool identity_known = om->rename.empty();
+            for (const auto& pr : om->pairs) {
+                if (!identity_known) break;
+                const auto* rp = dynamic_cast<const RadialPair*>(pr.get());
+                if (!rp || !rp->real || !QPointEq()(rp->Sb->exact_centre(), rp->Sa->exact_centre())) {
+                    identity_known = false;
+                    break;
+                }
+                const StarPatch& S1 = forward ? *rp->Sb : *rp->Sa;
+                const StarPatch& S2 = forward ? *rp->Sa : *rp->Sb;
+                for (const StarPatch* S : {&S1, &S2}) {
+                    const int side = S == &S1 ? s1 : s2;
+                    for (const Tet& t : S->tets()) {
+                        for (const Vid v : t) {
+                            if (v >= geo.Xq[side].size() || !QPointEq()(S->exact(v), geo.Xq[side][v])) {
+                                identity_known = false;
+                            }
+                        }
+                    }
+                }
+                if (!identity_known) break;
+                for (size_t f = 0; f < S1.faces().size(); ++f) {
+                    const Tri& g = S1.faces()[f];
+                    bool same = rp->fixed.count(g) > 0;
+                    for (int i = 0; i < 3 && same; ++i) same = QPointEq()(S1.exact(g[i]), S2.exact(g[i]));
+                    if (same) continue;
+                    Moving m;
+                    m.c = {{S1.exact_centre(), S1.exact(g[0]), S1.exact(g[1]), S1.exact(g[2])}};
+                    std::vector<PieceVertex> pv;
+                    for (const auto& x : m.c) pv.push_back(PieceVertex{0, QBary{}, x});
+                    m.box = box_of(pv);
+                    moving.push_back(std::move(m));
+                }
+            }
+            const auto tets_overlap_3d = [](const std::array<const QPoint*, 4>& A,
+                                            const std::array<const QPoint*, 4>& B) {
+                const auto separated_by = [](const std::array<const QPoint*, 4>& P,
+                                             const std::array<const QPoint*, 4>& Q) {
+                    for (int f = 0; f < 4; ++f) {
+                        const QPoint* fc[3];
+                        int m = 0;
+                        for (int j = 0; j < 4; ++j) {
+                            if (j != f) fc[m++] = P[j];
+                        }
+                        const int in_sg = exact_det_sign(*fc[0], *fc[1], *fc[2], *P[f]);
+                        if (in_sg == 0) continue;
+                        bool all_out = true;
+                        for (int j = 0; j < 4; ++j) {
+                            if (exact_det_sign(*fc[0], *fc[1], *fc[2], *Q[j]) == in_sg) {
+                                all_out = false;
+                                break;
+                            }
+                        }
+                        if (all_out) return true;
+                    }
+                    return false;
+                };
+                return !separated_by(A, B) && !separated_by(B, A);
+            };
+
+            std::vector<char> tet_moves(T1.size(), 0);
+            for (size_t q = 0; q < T1.size(); ++q) {
+                Tet tt = T1[q];
+                bool renamed = false;
+                if (!forward) {
+                    for (Vid& v : tt) {
+                        if (const auto it = om->rename.find(v); it != om->rename.end()) {
+                            v = it->second;
+                            renamed = true;
+                        }
+                    }
+                } else if (!om->rename.empty()) {
+                    renamed = true;
+                }
+                bool has_pair = false;
+                for (const auto& pr : om->pairs) {
+                    if (pr->has(tt, forward)) {
+                        has_pair = true;
+                        break;
+                    }
+                }
+                bool corner_moves = false;
+                for (const Vid v : T1[q]) {
+                    if (!geo.stays(v)) corner_moves = true;
+                }
+                if (!has_pair && !renamed && !corner_moves) {
+                    tet_moves[q] = 0;
+                    continue;
+                }
+                if (identity_known && has_pair && !renamed && !corner_moves) {
+                    const auto it_after = region_after.find(sorted(T1[q]));
+                    if (it_after != region_after.end() && it_after->second == R1[q]) {
+                        const std::array<const QPoint*, 4> tq = {{
+                            &geo.Xq[s1][T1[q][0]],
+                            &geo.Xq[s1][T1[q][1]],
+                            &geo.Xq[s1][T1[q][2]],
+                            &geo.Xq[s1][T1[q][3]]}};
+                        bool hits = false;
+                        for (const Moving& m : moving) {
+                            if (!boxes_meet(tbox[q], m.box)) continue;
+                            if (tets_overlap_3d(tq, {{&m.c[0], &m.c[1], &m.c[2], &m.c[3]}})) {
+                                hits = true;
+                                break;
+                            }
+                        }
+                        if (!hits) {
+                            tet_moves[q] = 0;
+                            continue;
+                        }
+                    }
+                }
+                tet_moves[q] = 1;
+            }
+            if (identity_known) {
+                for (size_t q = 0; q < T1.size(); ++q) {
+                    bool has_pair = false;
+                    for (const auto& pr : om->pairs) has_pair = has_pair || pr->has(T1[q], forward);
+                    if (has_pair || !tet_moves[q]) continue;
+                    Moving m;
+                    m.c = {{
+                        geo.Xq[s1][T1[q][0]],
+                        geo.Xq[s1][T1[q][1]],
+                        geo.Xq[s1][T1[q][2]],
+                        geo.Xq[s1][T1[q][3]]}};
+                    m.box = tbox[q];
+                    moving.push_back(std::move(m));
+                }
+            }
+
+            struct BoundaryFrustum
+            {
+                std::array<const QPoint*, 3> f;
+                int out_sgn = 0;
+                std::array<int, 3> cone_sg = {{0, 0, 0}};
+                std::pair<Eigen::Vector3d, Eigen::Vector3d> f_box;
+            };
+            struct DomainCache
+            {
+                std::vector<size_t> tets;
+                bool star = false;
+                QPoint centre;
+                std::vector<BoundaryFrustum> frustums;
+                std::pair<Eigen::Vector3d, Eigen::Vector3d> box;
+            };
+            constexpr uint32_t kActiveUnion = uint32_t(-2);
+            std::map<uint32_t, DomainCache> domains;
+            const auto get_domain = [&](const uint32_t reg) -> const DomainCache& {
+                const auto it = domains.find(reg);
+                if (it != domains.end()) return it->second;
+                DomainCache D;
+                D.box.first = Eigen::Vector3d::Constant(std::numeric_limits<double>::infinity());
+                D.box.second = -D.box.first;
+                const bool need_all = (reg == VolumePoint::kAnyRegion && multi_region);
+                for (size_t q = 0; q < T1.size(); ++q) {
+                    if (reg != VolumePoint::kAnyRegion && reg != kActiveUnion && R1[q] != reg) continue;
+                    if (!need_all && !tet_moves[q]) continue;
+                    D.tets.push_back(q);
+                    D.box.first = D.box.first.cwiseMin(tbox[q].first);
+                    D.box.second = D.box.second.cwiseMax(tbox[q].second);
+                }
+                if (D.tets.empty()) return domains.emplace(reg, std::move(D)).first->second;
+                struct FaceRec
+                {
+                    Tri f;
+                    Vid opp = 0;
+                    int count = 0;
+                };
+                std::map<Tri, FaceRec> fmap;
+                for (const size_t q : D.tets) {
+                    const Tet& t = T1[q];
+                    for (int c = 0; c < 4; ++c) {
+                        Tri f = {{t[(c + 1) % 4], t[(c + 2) % 4], t[(c + 3) % 4]}};
+                        std::sort(f.begin(), f.end());
+                        auto& rec = fmap[f];
+                        rec.f = f;
+                        rec.opp = t[c];
+                        ++rec.count;
+                    }
+                }
+                std::vector<std::pair<Tri, int>> bfaces;
+                std::map<std::pair<Vid, Vid>, std::vector<size_t>> edge_faces;
+                std::set<Vid> bverts;
+                for (const auto& [f, rec] : fmap) {
+                    if (rec.count != 1) continue;
+                    const int in_s = exact_det_sign(
+                        geo.Xq[s1][f[0]], geo.Xq[s1][f[1]], geo.Xq[s1][f[2]], geo.Xq[s1][rec.opp]);
+                    if (in_s == 0) {
+                        bfaces.clear();
+                        break;
+                    }
+                    const size_t idx = bfaces.size();
+                    bfaces.emplace_back(f, -in_s);
+                    for (int e_i = 0; e_i < 3; ++e_i) {
+                        Vid u = f[e_i], v = f[(e_i + 1) % 3];
+                        if (u > v) std::swap(u, v);
+                        edge_faces[{u, v}].push_back(idx);
+                        bverts.insert(f[e_i]);
+                    }
+                }
+                bool closed_connected = !bfaces.empty();
+                for (const auto& [edge, inc] : edge_faces) {
+                    if (inc.size() != 2) {
+                        closed_connected = false;
+                        break;
+                    }
+                }
+                if (closed_connected) {
+                    std::vector<char> vis(bfaces.size(), 0);
+                    std::vector<size_t> st_bfs = {0};
+                    vis[0] = 1;
+                    size_t reached = 0;
+                    while (!st_bfs.empty()) {
+                        const size_t u = st_bfs.back();
+                        st_bfs.pop_back();
+                        ++reached;
+                        const Tri& f = bfaces[u].first;
+                        for (int e_i = 0; e_i < 3; ++e_i) {
+                            Vid a = f[e_i], b = f[(e_i + 1) % 3];
+                            if (a > b) std::swap(a, b);
+                            for (const size_t nb : edge_faces[{a, b}]) {
+                                if (!vis[nb]) {
+                                    vis[nb] = 1;
+                                    st_bfs.push_back(nb);
+                                }
+                            }
+                        }
+                    }
+                    if (reached != bfaces.size()) closed_connected = false;
+                }
+                if (closed_connected) {
+                    std::vector<QPoint> cands;
+                    for (const Vid v : e.op_vertices) {
+                        if (v < geo.Xq[s1].size()) cands.push_back(geo.Xq[s1][v]);
+                    }
+                    if (e.op_vertices.size() >= 2 && e.op_vertices[0] < geo.Xq[s1].size() &&
+                        e.op_vertices[1] < geo.Xq[s1].size()) {
+                        QPoint mid;
+                        for (int d = 0; d < 3; ++d)
+                            mid[d] =
+                                (geo.Xq[s1][e.op_vertices[0]][d] + geo.Xq[s1][e.op_vertices[1]][d]) *
+                                Rat(0.5);
+                        cands.push_back(std::move(mid));
+                    }
+                    if (!bverts.empty()) {
+                        QPoint avg = {{Rat(0.), Rat(0.), Rat(0.)}};
+                        for (const Vid v : bverts) {
+                            for (int d = 0; d < 3; ++d) avg[d] = avg[d] + geo.Xq[s1][v][d];
+                        }
+                        const Rat inv(1.0 / double(bverts.size()));
+                        for (int d = 0; d < 3; ++d) avg[d] = avg[d] * inv;
+                        cands.push_back(std::move(avg));
+                    }
+                    for (const auto& pr : om->pairs) {
+                        if (const auto* rp = dynamic_cast<const RadialPair*>(pr.get())) {
+                            cands.push_back((forward ? rp->Sb : rp->Sa)->exact_centre());
+                        }
+                    }
+                    for (const QPoint& o : cands) {
+                        bool sees_all = true;
+                        for (const auto& [f, out_sgn] : bfaces) {
+                            if (exact_det_sign(
+                                    geo.Xq[s1][f[0]], geo.Xq[s1][f[1]], geo.Xq[s1][f[2]], o) !=
+                                -out_sgn) {
+                                sees_all = false;
+                                break;
+                            }
+                        }
+                        if (!sees_all) continue;
+                        D.star = true;
+                        D.centre = o;
+                        D.frustums.reserve(bfaces.size());
+                        const Rat third = Rat(1.) / Rat(3.);
+                        for (const auto& [f, out_sgn] : bfaces) {
+                            BoundaryFrustum bf;
+                            bf.f = {{&geo.Xq[s1][f[0]], &geo.Xq[s1][f[1]], &geo.Xq[s1][f[2]]}};
+                            bf.out_sgn = out_sgn;
+                            QPoint fmid;
+                            for (int d = 0; d < 3; ++d) {
+                                fmid[d] = ((*bf.f[0])[d] + (*bf.f[1])[d] + (*bf.f[2])[d]) * third;
+                            }
+                            for (int e_i = 0; e_i < 3; ++e_i) {
+                                bf.cone_sg[e_i] =
+                                    exact_det_sign(o, *bf.f[e_i], *bf.f[(e_i + 1) % 3], fmid);
+                            }
+                            std::vector<PieceVertex> fv = {
+                                PieceVertex{0, QBary{}, *bf.f[0]},
+                                PieceVertex{0, QBary{}, *bf.f[1]},
+                                PieceVertex{0, QBary{}, *bf.f[2]}};
+                            bf.f_box = box_of(fv);
+                            D.frustums.push_back(std::move(bf));
+                        }
+                        break;
+                    }
+                }
+                return domains.emplace(reg, std::move(D)).first->second;
+            };
+
+            std::unordered_map<uint64_t, QBary> entry_bary; // by vertex id and tet
+            std::vector<std::optional<QTetFrame>> entry_frame(T1.size());
+            for (const uint32_t pid : cand) {
+                const Poly& P = polys[pid];
+                if (identity_known) {
+                    std::vector<PieceVertex> pv;
+                    for (const uint32_t v : P.v) pv.push_back(PieceVertex{v, QBary{}, pos[v]});
+                    const auto pbox = box_of(pv);
+                    bool meets = false;
+                    for (const Moving& m : moving) {
+                        if (!boxes_meet(pbox, m.box)) continue;
+                        if (!clip_tet(pv, {{&m.c[0], &m.c[1], &m.c[2], &m.c[3]}}, no_name).empty()) {
+                            meets = true;
+                            break;
+                        }
+                    }
+                    if (!meets) continue;
+                }
+                // Every polygon is partitioned against the active union D_ext (`mine` = P \cap
+                // D_ext, `rem` = P \setminus D_ext) so mine \sqcup rem == P identically with zero
+                // gaps even when histories without exact positions bend interfaces by half-ulp
+                // midpoint splits.
+                const uint32_t dkey =
+                    (P.region == VolumePoint::kAnyRegion && multi_region)
+                        ? VolumePoint::kAnyRegion
+                        : kActiveUnion;
+                const DomainCache& D = get_domain(dkey);
+                if (D.tets.empty() || !boxes_meet({P.lo, P.hi}, D.box)) continue;
+                const DomainCache& D_ext = D;
+
+                std::vector<PieceVertex> pv;
+                pv.reserve(P.v.size());
+                for (const uint32_t v : P.v) {
+                    pv.push_back(PieceVertex{v, QBary{}, pos[v]});
+                }
+                const std::pair<Eigen::Vector3d, Eigen::Vector3d> pbox = box_of(pv);
+                std::vector<Piece> mine;
+                std::vector<size_t> hit_ext;
+                Eigen::Vector3d hit_lo =
+                    Eigen::Vector3d::Constant(std::numeric_limits<double>::infinity());
+                Eigen::Vector3d hit_hi = -hit_lo;
+                for (const size_t q : D.tets) {
+                    if (!boxes_meet(pbox, tbox[q])) continue;
+                    const Tet& t = T1[q];
+                    const std::array<const QPoint*, 4> c = {
+                        {&geo.Xq[s1][t[0]], &geo.Xq[s1][t[1]], &geo.Xq[s1][t[2]], &geo.Xq[s1][t[3]]}};
+                    auto inside = clip_tet(pv, c, name0);
+                    if (inside.empty()) continue;
+                    const auto ibox = box_of(inside);
+                    hit_lo = hit_lo.cwiseMin(ibox.first);
+                    hit_hi = hit_hi.cwiseMax(ibox.second);
+                    hit_ext.push_back(q);
+                    for (auto& v : inside) {
+                        const uint64_t bkey = (uint64_t(v.id) << 20) ^ uint64_t(q);
+                        auto it = entry_bary.find(bkey);
+                        if (it == entry_bary.end()) {
+                            if (!entry_frame[q]) entry_frame[q] = q_frame(*c[0], *c[1], *c[2], *c[3]);
+                            it = entry_bary.emplace(bkey, q_barycentric(*entry_frame[q], v.x)).first;
+                        }
+                        v.b = it->second;
+                    }
+                    mine.push_back(Piece{t, std::move(inside), pid});
+                }
+                if (mine.empty()) continue;
+
+                std::vector<std::vector<PieceVertex>> rem;
+                if (D_ext.star && hit_ext.size() >= 3) {
+                    const Eigen::Vector3d od = to_d(D_ext.centre);
+                    const Eigen::Vector3d dlo = hit_lo;
+                    const Eigen::Vector3d dhi = hit_hi;
+                    const double scale = std::max(
+                        {1.0, dlo.cwiseAbs().maxCoeff(), dhi.cwiseAbs().maxCoeff()});
+                    const double hit_span = (dhi - dlo).maxCoeff();
+                    const double peel_step = std::ldexp(
+                        1.0,
+                        int(std::floor(std::log2(std::max(hit_span * 0.125, scale * 1e-12)))));
+                    std::vector<PieceVertex> core = pv;
+                    for (int d = 0; d < 3 && !core.empty(); ++d) {
+                        const double lo_cut = (std::floor(dlo[d] / peel_step) - 1.0) * peel_step;
+                        const double hi_cut = (std::ceil(dhi[d] / peel_step) + 1.0) * peel_step;
+                        const int u = (d + 1) % 3, w = (d + 2) % 3;
+                        const auto make_axis_plane = [&](const double val) {
+                            std::array<QPoint, 3> ax = {{
+                                {{Rat(0.), Rat(0.), Rat(0.)}},
+                                {{Rat(0.), Rat(0.), Rat(0.)}},
+                                {{Rat(0.), Rat(0.), Rat(0.)}}}};
+                            const Rat qv(val);
+                            ax[0][d] = qv;
+                            ax[1][d] = qv;
+                            ax[1][u] = Rat(1.);
+                            ax[2][d] = qv;
+                            ax[2][w] = Rat(1.);
+                            return ax;
+                        };
+                        if (pbox.first[d] < lo_cut) {
+                            const auto axP = make_axis_plane(lo_cut);
+                            auto out = clip_plane(core, axP[0], axP[1], axP[2], -1, name0);
+                            if (!out.empty()) rem.push_back(std::move(out));
+                            core = clip_plane(core, axP[0], axP[1], axP[2], 1, name0);
+                        }
+                        if (!core.empty() && pbox.second[d] > hi_cut) {
+                            const auto axP = make_axis_plane(hi_cut);
+                            auto out = clip_plane(core, axP[0], axP[1], axP[2], 1, name0);
+                            if (!out.empty()) rem.push_back(std::move(out));
+                            core = clip_plane(core, axP[0], axP[1], axP[2], -1, name0);
+                        }
+                    }
+                    if (!core.empty()) {
+                        const auto cbox = box_of(core);
+                        const std::pair<Eigen::Vector3d, Eigen::Vector3d> pyr_box{
+                            cbox.first.cwiseMin(od), cbox.second.cwiseMax(od)};
+                        for (const BoundaryFrustum& bf : D_ext.frustums) {
+                            if (!boxes_meet(bf.f_box, pyr_box)) continue;
+                            auto sub = clip_plane(core, *bf.f[0], *bf.f[1], *bf.f[2], bf.out_sgn, name0);
+                            for (int e_i = 0; e_i < 3 && !sub.empty(); ++e_i) {
+                                if (bf.cone_sg[e_i] == 0) continue;
+                                sub = clip_plane(
+                                    sub,
+                                    D_ext.centre,
+                                    *bf.f[e_i],
+                                    *bf.f[(e_i + 1) % 3],
+                                    bf.cone_sg[e_i],
+                                    name0);
+                            }
+                            if (!sub.empty()) rem.push_back(std::move(sub));
+                        }
+                    }
+                } else {
+                    rem = {pv};
+                    for (const size_t q : hit_ext) {
+                        const Tet& t = T1[q];
+                        const std::array<const QPoint*, 4> c = {
+                            {&geo.Xq[s1][t[0]], &geo.Xq[s1][t[1]], &geo.Xq[s1][t[2]], &geo.Xq[s1][t[3]]}};
+                        std::vector<std::vector<PieceVertex>> next;
+                        for (auto& Q : rem) {
+                            if (clip_tet(Q, c, no_name).empty()) {
+                                next.push_back(std::move(Q));
+                                continue;
+                            }
+                            std::vector<PieceVertex> cur = Q;
+                            for (int f = 0; f < 4 && !cur.empty(); ++f) {
+                                std::array<const QPoint*, 3> fc;
+                                int m = 0;
+                                for (int j = 0; j < 4; ++j) {
+                                    if (j != f) fc[m++] = c[j];
+                                }
+                                const int sg = exact_det_sign(*fc[0], *fc[1], *fc[2], *c[f]);
+                                auto out = clip_plane(cur, *fc[0], *fc[1], *fc[2], -sg, name0);
+                                if (!out.empty()) next.push_back(std::move(out));
+                                cur = clip_plane(cur, *fc[0], *fc[1], *fc[2], sg, name0);
+                            }
+                        }
+                        rem = std::move(next);
+                    }
+                }
+                for (auto& pc : mine) pieces.push_back(std::move(pc));
+                rests.push_back(Rest{pid, std::move(rem)});
+            }
+            if (rests.empty()) continue;
+            // through the pairs, as OpMap::apply_with takes a point
+            try {
+                if (!forward) {
+                    for (auto& pc : pieces) {
+                        for (Vid& v : pc.t) {
+                            if (const auto it = om->rename.find(v); it != om->rename.end()) v = it->second;
+                        }
+                    }
+                }
+                const size_t np = om->pairs.size();
+                for (size_t i = 0; i < np; ++i) {
+                    const auto& pr = om->pairs[forward ? i : np - 1 - i];
+                    std::vector<Piece> mapped, other;
+                    for (auto& pc : pieces) (pr->has(pc.t, forward) ? mapped : other).push_back(std::move(pc));
+                    if (!mapped.empty()) pr->map_pieces(mapped, forward, ctx);
+                    pieces = std::move(other);
+                    for (auto& pc : mapped) pieces.push_back(std::move(pc));
+                }
+                if (forward) {
+                    for (auto& pc : pieces) {
+                        for (Vid& v : pc.t) {
+                            for (const auto& [real, nm] : om->rename) {
+                                if (v == nm) v = real;
+                            }
+                        }
+                    }
+                }
+                for (const auto& pc : pieces) {
+                    if (!region_after.count(sorted(pc.t))) throw Fail("surfaces: a piece in no tet after");
+                }
+            } catch (const Fail&) {
+                ++st.ops_failed;
+                continue;
+            }
+            st.pieces_mapped += pieces.size();
+            ++st.ops_touched;
+            for (const auto& pc : pieces) {
+                for (const auto& v : pc.v) {
+                    ExactPoint Y = geo.place_q(s2, pc.t, v.b);
+                    const auto it = fpos.find(v.id);
+                    if (it == fpos.end()) {
+                        fpos.emplace(v.id, std::move(Y));
+                        where.emplace(v.id, std::make_pair(pc.t, v.b));
+                    } else if (!QPointEq()(it->second, Y)) {
+                        ++st.inconsistent_vertices;
+                    }
+                }
+            }
+        }
+        for (const auto& r : rests) {
+            for (const auto& part : r.parts) {
+                for (const auto& v : part) {
+                    const auto it = fpos.find(v.id);
+                    if (it == fpos.end()) {
+                        fpos.emplace(v.id, v.x);
+                    } else if (!QPointEq()(it->second, v.x)) {
+                        ++st.inconsistent_vertices;
+                    }
+                }
+            }
+        }
+        for (const auto& r : rests) polys[r.poly].alive = false;
+
+        std::set<uint32_t> rounded;
+        // The vertices this operation changed: new, moved or rounded. An untouched polygon was
+        // without corners inside its edges before, so only a changed vertex can land in one.
+        std::vector<std::pair<uint32_t, Eigen::Vector3d>> changed;
+        for (const auto& [id, x] : fpos) {
+            if (id >= pos.size() || rounded.count(id) || !QPointEq()(x, pos[id])) {
+                changed.emplace_back(id, to_d(x));
+            }
+        }
+        std::vector<uint32_t> around;
+        const auto visit = [&](std::array<int64_t, 3> a,
+                               std::array<int64_t, 3> b,
+                               std::vector<uint32_t>& dst,
+                               const std::function<bool(const Poly&)>& meets) {
+            for (int d = 0; d < 3; ++d) {
+                a[d] = std::max(a[d], k_lo[d]);
+                b[d] = std::min(b[d], k_hi[d]);
+            }
+            for (int64_t x = a[0]; x <= b[0]; ++x) {
+                for (int64_t y = a[1]; y <= b[1]; ++y) {
+                    for (int64_t z = a[2]; z <= b[2]; ++z) {
+                        const auto it = grid.find({{x, y, z}});
+                        if (it == grid.end()) continue;
+                        auto& bucket = it->second;
+                        size_t dead = 0;
+                        for (const uint32_t id : bucket) dead += !polys[id].alive;
+                        if (2 * dead > bucket.size()) {
+                            bucket.erase(
+                                std::remove_if(
+                                    bucket.begin(),
+                                    bucket.end(),
+                                    [&](const uint32_t id) { return !polys[id].alive; }),
+                                bucket.end());
+                        }
+                        for (const uint32_t id : bucket) {
+                            if (!polys[id].alive || seen_stamp[id] == cur_stamp) continue;
+                            if (!meets(polys[id])) continue;
+                            seen_stamp[id] = cur_stamp;
+                            dst.push_back(id);
+                        }
+                    }
+                }
+            }
+        };
+        {
+            next_stamp();
+            // Only a polygon whose box holds a changed vertex can need anything: a new vertex can
+            // only merge with one of its corners there, a changed one land in one of its edges, a
+            // rounded one bend it. The changed vertices by grid cell: each cell scanned once.
+            std::unordered_map<std::array<int64_t, 3>, std::vector<Eigen::Vector3d>, KeyHash> by_cell;
+            const auto file = [&](const Eigen::Vector3d& d) {
+                const auto a = key(d - grid_pad(d)), b = key(d + grid_pad(d));
+                for (int64_t x = a[0]; x <= b[0]; ++x) {
+                    for (int64_t y = a[1]; y <= b[1]; ++y) {
+                        for (int64_t z = a[2]; z <= b[2]; ++z) by_cell[{{x, y, z}}].push_back(d);
+                    }
+                }
+            };
+            for (const auto& [id, d] : changed) {
+                file(d);
+                // and where a moved vertex was: the polygons it is a corner of hold that
+                if (id < pos_d.size()) file(pos_d[id]);
+            }
+            for (const auto& [kc, ds] : by_cell) {
+                visit(kc, kc, around, [&](const Poly& P) {
+                    for (const auto& d : ds) {
+                        if (boxes_meet({P.lo, P.hi}, {d, d})) return true;
+                    }
+                    return false;
+                });
+            }
+        }
+        std::unordered_map<QPoint, uint32_t, QPointHash, QPointEq> canon;
+        std::unordered_map<uint32_t, uint32_t> rep;
+        for (const uint32_t pid : around) {
+            for (const uint32_t v : polys[pid].v) {
+                const auto [it, fresh] = canon.emplace(pos[v], v);
+                if (!fresh && v < it->second) it->second = v;
+            }
+        }
+        for (const auto& [id, x] : fpos) {
+            const auto [it, fresh] = canon.emplace(x, id);
+            if (!fresh && id < it->second) it->second = id;
+        }
+        for (const uint32_t pid : around) {
+            for (const uint32_t v : polys[pid].v) rep[v] = canon.at(pos[v]);
+        }
+        for (const auto& [id, x] : fpos) rep[id] = canon.at(x);
+        const auto R = [&](const uint32_t id) { return rep.count(id) ? rep.at(id) : id; };
+
+        if (pos.size() < ctx.next_id) {
+            pos.resize(ctx.next_id, ExactPoint{});
+            pos_d.resize(ctx.next_id, Eigen::Vector3d::Zero());
+        }
+        for (const auto& [id, x] : fpos) {
+            const uint32_t rid = rep.at(id);
+            pos[rid] = x;
+            pos_d[rid] = to_d(x);
+        }
+
+        struct NewPoly
+        {
+            std::vector<uint32_t> v;
+            uint32_t sheet, region;
+            uint64_t affine_tag;
+        };
+        std::vector<NewPoly> made;
+        const auto add = [&](const std::vector<uint32_t>& ids,
+                             const uint32_t sheet,
+                             const uint32_t region,
+                             const uint64_t affine_tag) {
+            std::vector<uint32_t> v;
+            for (const uint32_t id : ids) {
+                const uint32_t r = R(id);
+                if (v.empty() || v.back() != r) v.push_back(r);
+            }
+            while (v.size() > 1 && v.front() == v.back()) v.pop_back();
+            if (v.size() >= 3) made.push_back(NewPoly{std::move(v), sheet, region, affine_tag});
+        };
+        for (const auto& dp : direct_pieces) {
+            add(dp.ids, dp.sheet, dp.region, dp.affine_tag);
+        }
+        for (const auto& pc : pieces) {
+            std::vector<uint32_t> ids;
+            ids.reserve(pc.v.size());
+            for (const auto& v : pc.v) ids.push_back(v.id);
+            add(ids, polys[pc.poly].sheet, region_after.at(sorted(pc.t)), next_affine_tag++);
+        }
+        for (const auto& r : rests) {
+            for (const auto& part : r.parts) {
+                std::vector<uint32_t> ids;
+                ids.reserve(part.size());
+                for (const auto& v : part) ids.push_back(v.id);
+                const uint32_t reg =
+                    (polys[r.poly].region == VolumePoint::kAnyRegion && !multi_region)
+                        ? R1[0]
+                        : polys[r.poly].region;
+                add(ids, polys[r.poly].sheet, reg, polys[r.poly].affine_tag);
+            }
+        }
+        // No corner of a polygon inside another's edge: a vertex in the neighborhood that lies
+        // strictly inside an edge of another polygon goes into that edge. The polygons made
+        // against every vertex around; those around, untouched, against the changed ones only.
+        const auto insert_on_edges = [&](const bool only_rounded) -> size_t {
+            const size_t inserted_before = st.inserted_on_edges;
+            const auto holds_rounded = [&](const std::vector<uint32_t>& v) {
+                for (const uint32_t x : v) {
+                    if (rounded.count(x)) return true;
+                }
+                return false;
+            };
+            constexpr double eps = std::numeric_limits<double>::epsilon();
+            std::set<uint32_t> cand_v, changed_v;
+            std::unordered_set<std::array<int64_t, 3>, KeyHash> edge_cells;
+            const auto mark_edge_cells = [&](const std::vector<uint32_t>& v, const bool remap) {
+                if (v.size() < 2) return;
+                for (size_t i = 0; i < v.size(); ++i) {
+                    const uint32_t a = remap ? R(v[i]) : v[i];
+                    const uint32_t b = remap ? R(v[(i + 1) % v.size()]) : v[(i + 1) % v.size()];
+                    const Eigen::Vector3d& da = pos_d[a];
+                    const Eigen::Vector3d& db = pos_d[b];
+                    const Eigen::Vector3d dab = db - da;
+                    const double Mab = std::max(da.cwiseAbs().maxCoeff(), db.cwiseAbs().maxCoeff());
+                    const Eigen::Vector3d ep =
+                        grid_pad(da).cwiseMax(grid_pad(db)) +
+                        Eigen::Vector3d::Constant(32.0 * eps * Mab + 1e-280);
+                    const int64_t nsteps = std::max<int64_t>(
+                        1,
+                        std::min<int64_t>(
+                            1024, int64_t(std::ceil(dab.cwiseAbs().maxCoeff() / h))));
+                    for (int64_t s = 0; s < nsteps; ++s) {
+                        const double t0 = double(s) / double(nsteps);
+                        const double t1 = double(s + 1) / double(nsteps);
+                        const Eigen::Vector3d p0 = da + t0 * dab;
+                        const Eigen::Vector3d p1 = da + t1 * dab;
+                        auto ka = key(p0.cwiseMin(p1) - ep);
+                        auto kb = key(p0.cwiseMax(p1) + ep);
+                        for (int d = 0; d < 3; ++d) {
+                            ka[d] = std::max(ka[d], k_lo[d]);
+                            kb[d] = std::min(kb[d], k_hi[d]);
+                        }
+                        for (int64_t x = ka[0]; x <= kb[0]; ++x) {
+                            for (int64_t y = ka[1]; y <= kb[1]; ++y) {
+                                for (int64_t z = ka[2]; z <= kb[2]; ++z) {
+                                    edge_cells.insert({{x, y, z}});
+                                }
+                            }
+                        }
+                    }
+                }
+            };
+            for (const auto& m : made) {
+                for (const uint32_t v : m.v) cand_v.insert(v);
+                if (!only_rounded || holds_rounded(m.v)) mark_edge_cells(m.v, false);
+            }
+            for (const uint32_t id : around) {
+                for (const uint32_t v : polys[id].v) cand_v.insert(R(v));
+                if (only_rounded && holds_rounded(polys[id].v)) mark_edge_cells(polys[id].v, true);
+            }
+            if (!edge_cells.empty()) {
+                next_stamp();
+                for (const auto& kc : edge_cells) {
+                    const auto it = grid.find(kc);
+                    if (it == grid.end()) continue;
+                    auto& bucket = it->second;
+                    size_t dead = 0;
+                    for (const uint32_t id : bucket) dead += !polys[id].alive;
+                    if (2 * dead > bucket.size()) {
+                        bucket.erase(
+                            std::remove_if(
+                                bucket.begin(),
+                                bucket.end(),
+                                [&](const uint32_t id) { return !polys[id].alive; }),
+                            bucket.end());
+                    }
+                    for (const uint32_t id : bucket) {
+                        if (!polys[id].alive || seen_stamp[id] == cur_stamp) continue;
+                        seen_stamp[id] = cur_stamp;
+                        for (const uint32_t v : polys[id].v) {
+                            const uint32_t r = R(v);
+                            auto ck = key(pos_d[r]);
+                            for (int d = 0; d < 3; ++d) {
+                                ck[d] = std::clamp(ck[d], k_lo[d], k_hi[d]);
+                            }
+                            if (edge_cells.count(ck)) cand_v.insert(r);
+                        }
+                    }
+                }
+            }
+            for (const auto& [id, d] : changed) {
+                changed_v.insert(R(id));
+            }
+            const std::vector<uint32_t> placed(cand_v.begin(), cand_v.end());
+            bool has_vg_box = false;
+            Eigen::Vector3d vg_lo = blo, vg_hi = bhi;
+            const auto expand_vg = [&](const uint32_t id) {
+                const Eigen::Vector3d& d = pos_d[id];
+                if (!has_vg_box) {
+                    vg_lo = vg_hi = d;
+                    has_vg_box = true;
+                } else {
+                    vg_lo = vg_lo.cwiseMin(d);
+                    vg_hi = vg_hi.cwiseMax(d);
+                }
+            };
+            for (const uint32_t id : placed) expand_vg(id);
+            for (const uint32_t id : changed_v) expand_vg(id);
+            if (only_rounded) {
+                for (const uint32_t x : rounded) expand_vg(R(x));
+            }
+            const double div = std::clamp(
+                std::cbrt(double(std::max<size_t>(placed.size(), 1))), 4.0, 64.0);
+            const double cell = std::max((vg_hi - vg_lo).maxCoeff() / div, 1e-12);
+            const auto vkey = [&](const Eigen::Vector3d& x) {
+                std::array<int64_t, 3> kk;
+                for (int d = 0; d < 3; ++d) {
+                    const double f = std::floor((x[d] - vg_lo[d]) / cell);
+                    kk[d] = int64_t(std::max(-4e15, std::min(4e15, f)));
+                }
+                return kk;
+            };
+            std::unordered_map<std::array<int64_t, 3>, std::vector<uint32_t>, KeyHash> vg;
+            for (const uint32_t id : placed) vg[vkey(pos_d[id])].push_back(id);
+            const std::vector<uint32_t> changed_list(changed_v.begin(), changed_v.end());
+            std::unordered_map<std::array<int64_t, 3>, std::vector<uint32_t>, KeyHash> vg_changed;
+            for (const uint32_t id : changed_list) vg_changed[vkey(pos_d[id])].push_back(id);
+            struct MpzScratch
+            {
+                mpz_t ab_n[3];
+                mpz_t z[6];
+                MpzScratch()
+                {
+                    for (auto& x : ab_n) mpz_init(x);
+                    for (auto& x : z) mpz_init(x);
+                }
+                ~MpzScratch()
+                {
+                    for (auto& x : ab_n) mpz_clear(x);
+                    for (auto& x : z) mpz_clear(x);
+                }
+            } mpz_sc;
+            const auto diff_num = [](mpz_t dst, const Rat& q, const Rat& p) {
+                mpz_mul(dst, mpq_numref(q.value), mpq_denref(p.value));
+                mpz_submul(dst, mpq_numref(p.value), mpq_denref(q.value));
+            };
+            const auto fix = [&](std::vector<uint32_t>& v, const auto& vg, const std::vector<uint32_t>& all) {
+                if (all.empty() || v.size() < 2) return;
+                std::vector<uint32_t> out;
+                for (size_t i = 0; i < v.size(); ++i) {
+                    const uint32_t a = v[i], b = v[(i + 1) % v.size()];
+                    out.push_back(a);
+                    const Eigen::Vector3d& da = pos_d[a];
+                    const Eigen::Vector3d& db = pos_d[b];
+                    const Eigen::Vector3d dab = db - da;
+                    const double abn = dab.norm();
+                    const double Mab = std::max(da.cwiseAbs().maxCoeff(), db.cwiseAbs().maxCoeff());
+                    const Eigen::Vector3d lo = da.cwiseMin(db), hi = da.cwiseMax(db);
+                    const double pad = 16 * eps * Mab + 1e-290;
+                    const auto ka = vkey(lo - Eigen::Vector3d::Constant(pad)),
+                               kb = vkey(hi + Eigen::Vector3d::Constant(pad));
+                    std::vector<uint32_t> on;
+                    bool ab_ready = false;
+                    int dom = 0, s_dom = 0;
+                    double ncells = 1;
+                    for (int d = 0; d < 3; ++d) ncells *= double(kb[d] - ka[d] + 1);
+                    std::vector<const std::vector<uint32_t>*> buckets;
+                    if (ncells <= 64.0) {
+                        for (int64_t x = ka[0]; x <= kb[0]; ++x) {
+                            for (int64_t y = ka[1]; y <= kb[1]; ++y) {
+                                for (int64_t z = ka[2]; z <= kb[2]; ++z) {
+                                    const auto it = vg.find({{x, y, z}});
+                                    if (it != vg.end()) buckets.push_back(&it->second);
+                                }
+                            }
+                        }
+                    } else if (all.size() <= 64) {
+                        buckets.push_back(&all);
+                    } else {
+                        const double spad =
+                            4.0 * pad +
+                            16.0 * eps *
+                                std::max(
+                                    {Mab,
+                                     vg_lo.cwiseAbs().maxCoeff(),
+                                     vg_hi.cwiseAbs().maxCoeff()}) +
+                            1e-280;
+                        double t_lo = 0.0, t_hi = 1.0;
+                        bool hits_vg = true;
+                        for (int d = 0; d < 3; ++d) {
+                            const double L = vg_lo[d] - spad - da[d];
+                            const double U = vg_hi[d] + spad - da[d];
+                            if (std::abs(dab[d]) <= 1e-290) {
+                                if (L > 0.0 || U < 0.0) {
+                                    hits_vg = false;
+                                    break;
+                                }
+                            } else {
+                                double s0 = L / dab[d], s1 = U / dab[d];
+                                if (s0 > s1) std::swap(s0, s1);
+                                const double dt0 = 8.0 * eps * std::abs(s0) + 1e-14;
+                                const double dt1 = 8.0 * eps * std::abs(s1) + 1e-14;
+                                t_lo = std::max(t_lo, s0 - dt0);
+                                t_hi = std::min(t_hi, s1 + dt1);
+                                if (t_lo > t_hi) {
+                                    hits_vg = false;
+                                    break;
+                                }
+                            }
+                        }
+                        if (hits_vg) {
+                            const Eigen::Vector3d qa = da + t_lo * dab;
+                            const Eigen::Vector3d qb = da + t_hi * dab;
+                            const int64_t nsteps = std::max<int64_t>(
+                                1,
+                                std::min<int64_t>(
+                                    128,
+                                    int64_t(std::ceil((qb - qa).cwiseAbs().maxCoeff() / cell))));
+                            const Eigen::Vector3d step_pad =
+                                Eigen::Vector3d::Constant(2.0 * pad + 16.0 * eps * Mab + 1e-280);
+                            std::unordered_set<const std::vector<uint32_t>*> seen_b;
+                            for (int64_t s = 0; s < nsteps; ++s) {
+                                const double u0 =
+                                    t_lo + (t_hi - t_lo) * (double(s) / double(nsteps));
+                                const double u1 =
+                                    t_lo + (t_hi - t_lo) * (double(s + 1) / double(nsteps));
+                                const Eigen::Vector3d p0 = da + u0 * dab;
+                                const Eigen::Vector3d p1 = da + u1 * dab;
+                                const auto sa = vkey(p0.cwiseMin(p1) - step_pad);
+                                const auto sb = vkey(p0.cwiseMax(p1) + step_pad);
+                                for (int64_t x = sa[0]; x <= sb[0]; ++x) {
+                                    for (int64_t y = sa[1]; y <= sb[1]; ++y) {
+                                        for (int64_t z = sa[2]; z <= sb[2]; ++z) {
+                                            const auto it = vg.find({{x, y, z}});
+                                            if (it != vg.end() &&
+                                                seen_b.insert(&it->second).second) {
+                                                buckets.push_back(&it->second);
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    for (const auto* bucket : buckets) {
+                        for (const uint32_t w : *bucket) {
+                            if (w == a || w == b) continue;
+                            const Eigen::Vector3d& dw = pos_d[w];
+                            if (((dw.array() < lo.array() - pad) ||
+                                 (dw.array() > hi.array() + pad))
+                                    .any()) {
+                                continue;
+                            }
+                            const Eigen::Vector3d daw = dw - da;
+                            const double M = std::max(Mab, dw.cwiseAbs().maxCoeff());
+                            const double cerr =
+                                24 * eps * (abn * daw.norm() + M * (abn + daw.norm())) + 1e-290;
+                            if (dab.cross(daw).cwiseAbs().maxCoeff() > cerr) continue;
+                            const double ddot = dab.dot(daw);
+                            if (ddot <= -cerr || ddot >= abn * abn + cerr) continue;
+                            const QPoint& A = pos[a];
+                            const QPoint& B = pos[b];
+                            const QPoint& W = pos[w];
+                            if (!ab_ready) {
+                                for (int d = 0; d < 3; ++d) diff_num(mpz_sc.ab_n[d], B[d], A[d]);
+                                dom = 0;
+                                if (std::abs(dab[1]) > std::abs(dab[dom]) &&
+                                    mpz_sgn(mpz_sc.ab_n[1]) != 0)
+                                    dom = 1;
+                                if (std::abs(dab[2]) > std::abs(dab[dom]) &&
+                                    mpz_sgn(mpz_sc.ab_n[2]) != 0)
+                                    dom = 2;
+                                if (mpz_sgn(mpz_sc.ab_n[dom]) == 0) {
+                                    for (int d = 0; d < 3; ++d) {
+                                        if (mpz_sgn(mpz_sc.ab_n[d]) != 0) dom = d;
+                                    }
+                                }
+                                s_dom = mpz_sgn(mpz_sc.ab_n[dom]);
+                                ab_ready = true;
+                            }
+                            if (s_dom == 0) continue;
+                            const double d_tol = 4.0 * eps * M + 1e-290;
+                            if (s_dom > 0) {
+                                if (dw[dom] <= da[dom] - d_tol || dw[dom] >= db[dom] + d_tol) {
+                                    continue;
+                                }
+                                if (dw[dom] <= da[dom] + d_tol &&
+                                    !(mpq_cmp(A[dom].value, W[dom].value) < 0)) {
+                                    continue;
+                                }
+                                if (dw[dom] >= db[dom] - d_tol &&
+                                    !(mpq_cmp(W[dom].value, B[dom].value) < 0)) {
+                                    continue;
+                                }
+                            } else {
+                                if (dw[dom] <= db[dom] - d_tol || dw[dom] >= da[dom] + d_tol) {
+                                    continue;
+                                }
+                                if (dw[dom] <= db[dom] + d_tol &&
+                                    !(mpq_cmp(B[dom].value, W[dom].value) < 0)) {
+                                    continue;
+                                }
+                                if (dw[dom] >= da[dom] - d_tol &&
+                                    !(mpq_cmp(W[dom].value, A[dom].value) < 0)) {
+                                    continue;
+                                }
+                            }
+                            diff_num(mpz_sc.z[0], W[dom], A[dom]);
+                            const auto collin_axis = [&](const int u) {
+                                diff_num(mpz_sc.z[1], W[u], A[u]);
+                                const int s1 = s_dom * mpz_sgn(mpz_sc.z[1]);
+                                const int s2 = mpz_sgn(mpz_sc.ab_n[u]) * mpz_sgn(mpz_sc.z[0]);
+                                if (s1 != s2) return false;
+                                if (s1 == 0) return true;
+                                mpz_mul(mpz_sc.z[2], mpz_sc.ab_n[dom], mpz_sc.z[1]);
+                                mpz_mul(
+                                    mpz_sc.z[3],
+                                    mpq_denref(B[u].value),
+                                    mpq_denref(W[dom].value));
+                                mpz_mul(mpz_sc.z[4], mpz_sc.z[2], mpz_sc.z[3]);
+                                mpz_mul(mpz_sc.z[2], mpz_sc.ab_n[u], mpz_sc.z[0]);
+                                mpz_mul(
+                                    mpz_sc.z[3],
+                                    mpq_denref(B[dom].value),
+                                    mpq_denref(W[u].value));
+                                mpz_mul(mpz_sc.z[5], mpz_sc.z[2], mpz_sc.z[3]);
+                                return mpz_cmp(mpz_sc.z[4], mpz_sc.z[5]) == 0;
+                            };
+                            const int u1 = (dom + 1) % 3, u2 = (dom + 2) % 3;
+                            if (!collin_axis(u1) || !collin_axis(u2)) continue;
+                            on.push_back(w);
+                        }
+                    }
+                    if (on.size() > 1) {
+                        std::sort(on.begin(), on.end(), [&](const uint32_t x, const uint32_t y) {
+                            if (x == y) return false;
+                            const double dx = pos_d[x][dom], dy = pos_d[y][dom];
+                            const double stol =
+                                4.0 * eps * std::max(std::abs(dx), std::abs(dy)) + 1e-290;
+                            if (std::abs(dx - dy) > stol) {
+                                return s_dom > 0 ? (dx < dy) : (dy < dx);
+                            }
+                            return s_dom > 0 ? (mpq_cmp(pos[x][dom].value, pos[y][dom].value) < 0)
+                                             : (mpq_cmp(pos[y][dom].value, pos[x][dom].value) < 0);
+                        });
+                    }
+                    for (const uint32_t w : on) {
+                        if (out.back() != w) {
+                            out.push_back(w);
+                            ++st.inserted_on_edges;
+                        }
+                    }
+                }
+                v = std::move(out);
+            };
+            // after rounding: a polygon holding a rounded vertex against every vertex around, the
+            // others against the rounded ones only (one may have landed on an edge of theirs)
+            std::vector<uint32_t> rounded_list;
+            std::unordered_map<std::array<int64_t, 3>, std::vector<uint32_t>, KeyHash> vg_rounded;
+            if (only_rounded) {
+                for (const uint32_t x : rounded) {
+                    const uint32_t r = R(x);
+                    rounded_list.push_back(r);
+                    vg_rounded[vkey(pos_d[r])].push_back(r);
+                }
+            }
+            for (auto& m : made) {
+                if (!only_rounded || holds_rounded(m.v)) {
+                    fix(m.v, vg, placed);
+                } else if (!rounded_list.empty()) {
+                    fix(m.v, vg_rounded, rounded_list);
+                }
+            }
+            for (const uint32_t id : around) {
+                if (only_rounded) {
+                    auto& v = polys[id].v;
+                    const size_t before = v.size();
+                    if (holds_rounded(v)) {
+                        fix(v, vg, placed);
+                    } else if (!rounded_list.empty()) {
+                        fix(v, vg_rounded, rounded_list);
+                    }
+                    if (v.size() != before) insert(id);
+                    continue;
+                }
+                auto& v = polys[id].v;
+                std::vector<uint32_t> w;
+                for (const uint32_t x : v) {
+                    const uint32_t r = R(x);
+                    if (w.empty() || w.back() != r) w.push_back(r);
+                }
+                while (w.size() > 1 && w.front() == w.back()) w.pop_back();
+                const bool renamed = w != v;
+                v = std::move(w);
+                const size_t before = v.size();
+                if (!vg_changed.empty()) {
+                    fix(v, vg_changed, changed_list);
+                }
+                if (renamed || v.size() != before) insert(id);
+            }
+            return st.inserted_on_edges - inserted_before;
+        };
+        insert_on_edges(false);
+        const auto split_poly_set = [&](const std::set<uint32_t>& which) {
+            if (which.empty()) return;
+            const auto holds = [&](const std::vector<uint32_t>& v) {
+                for (const uint32_t x : v) {
+                    if (which.count(x)) return true;
+                }
+                return false;
+            };
+            std::vector<NewPoly> split;
+            split.reserve(made.size());
+            for (auto& mp : made) {
+                if (!holds(mp.v)) {
+                    split.push_back(std::move(mp));
+                    continue;
+                }
+                if (mp.v.size() == 3) {
+                    if (!collinear(pos[mp.v[0]], pos[mp.v[1]], pos[mp.v[2]])) {
+                        split.push_back(std::move(mp));
+                    }
+                    continue;
+                }
+                for (const auto& t : triangulate_convex(mp.v, pos)) {
+                    split.push_back(NewPoly{{t[0], t[1], t[2]}, mp.sheet, mp.region, mp.affine_tag});
+                }
+            }
+            made = std::move(split);
+            for (const uint32_t id : around) {
+                std::vector<uint32_t> v;
+                v.reserve(polys[id].v.size());
+                for (const uint32_t x : polys[id].v) v.push_back(R(x));
+                if (!holds(v)) continue;
+                if (v.size() == 3) {
+                    if (collinear(pos[v[0]], pos[v[1]], pos[v[2]])) {
+                        polys[id].alive = false;
+                    } else if (v != polys[id].v) {
+                        polys[id].v = std::move(v);
+                        insert(id);
+                    }
+                    continue;
+                }
+                polys[id].alive = false;
+                for (const auto& t : triangulate_convex(v, pos)) {
+                    made.push_back(
+                        NewPoly{{t[0], t[1], t[2]}, polys[id].sheet, polys[id].region, polys[id].affine_tag});
+                }
+            }
+            around.erase(
+                std::remove_if(
+                    around.begin(),
+                    around.end(),
+                    [&](const uint32_t id) { return !polys[id].alive; }),
+                around.end());
+        };
+
+        // Bounded sizes: a vertex this operation placed whose exact coordinates have grown past
+        // kLimbs limbs is rounded -- through a tet, in its barycentric coordinates there, in a
+        // canonical order (by vertex, the largest taking one minus the others: the same in every
+        // tet it is in, a zero kept zero, so it stays on the faces it is on); outside the moving
+        // tets, each coordinate to kTerms doubles. Every >3-gon holding a candidate vertex is
+        // triangulated first on the exact unrounded points (where every polygon is planar and
+        // convex), and each rounding is accepted only if it collides with no other vertex and
+        // keeps every incident triangle's normal oriented with its exact unrounded normal
+        // (escalating precision or keeping exact coordinates on ultra-thin slivers).
+        {
+            constexpr size_t kLimbs = 32;
+            const auto limbs = [](const ExactPoint& x) {
+                size_t n = 0;
+                for (const auto& c : x) {
+                    n = std::max(n, mpz_size(mpq_numref(c.value)) + mpz_size(mpq_denref(c.value)));
+                }
+                return n;
+            };
+            std::set<uint32_t> cand_round;
+            for (const auto& [cid, cd] : changed) {
+                const uint32_t id = R(cid);
+                if (limbs(pos[id]) > kLimbs) cand_round.insert(id);
+            }
+            if (!cand_round.empty()) {
+                split_poly_set(cand_round);
+
+                using Nz = std::vector<std::pair<Vid, Rat>>;
+                const auto nonzero = [](const Tet& t, const QBary& b) {
+                    Nz nz;
+                    for (int c = 0; c < 4; ++c) {
+                        if (b[c].get_sign() > 0) nz.emplace_back(t[c], b[c]);
+                    }
+                    std::sort(nz.begin(), nz.end(), [](const auto& a, const auto& c) {
+                        return a.first < c.first;
+                    });
+                    return nz;
+                };
+                const auto nz_less = [](const Nz& a, const Nz& b) {
+                    for (size_t i = 0; i < a.size() && i < b.size(); ++i) {
+                        if (a[i].first != b[i].first) return a[i].first < b[i].first;
+                        if (!(a[i].second == b[i].second)) return a[i].second < b[i].second;
+                    }
+                    return a.size() < b.size();
+                };
+                std::unordered_map<uint32_t, Nz> where_r;
+                for (const auto& [wid, tb] : where) {
+                    Nz nz = nonzero(tb.first, tb.second);
+                    const auto [it, fresh] = where_r.emplace(rep.at(wid), nz);
+                    if (!fresh && nz_less(nz, it->second)) it->second = std::move(nz);
+                }
+                for (const uint32_t id : cand_round) {
+                    if (where_r.find(id) == where_r.end()) {
+                        if (const auto loc = geo.locate_q_strict(
+                                s2, T2, pos[id], [](size_t) { return true; })) {
+                            where_r.emplace(id, nonzero(T2[loc->first], loc->second));
+                        }
+                    }
+                }
+
+                const auto cross3 = [](const ExactPoint& a, const ExactPoint& b, const ExactPoint& c) {
+                    Rat ab[3], ac[3];
+                    for (int d = 0; d < 3; ++d) {
+                        ab[d] = b[d] - a[d];
+                        ac[d] = c[d] - a[d];
+                    }
+                    return ExactPoint{{
+                        ab[1] * ac[2] - ab[2] * ac[1],
+                        ab[2] * ac[0] - ab[0] * ac[2],
+                        ab[0] * ac[1] - ab[1] * ac[0]}};
+                };
+
+                constexpr double eps_r = std::numeric_limits<double>::epsilon();
+                struct IncTri
+                {
+                    std::array<uint32_t, 3> v;
+                    mutable std::optional<ExactPoint> n0;
+                    Eigen::Vector3d dn0;
+                    double dn0_norm = 0;
+                    double cerr0 = 0;
+                };
+                std::vector<IncTri> inc_tris;
+                std::unordered_map<uint32_t, std::vector<size_t>> inc_of;
+                std::unordered_map<QPoint, uint32_t, QPointHash, QPointEq> occupied;
+                const auto reg_tri = [&](const std::vector<uint32_t>& v) {
+                    for (const uint32_t x : v) occupied.emplace(pos[x], x);
+                    if (v.size() != 3) return;
+                    bool any = false;
+                    for (const uint32_t x : v) {
+                        if (cand_round.count(x)) any = true;
+                    }
+                    if (!any) return;
+                    const size_t ti = inc_tris.size();
+                    const Eigen::Vector3d& d0 = pos_d[v[0]];
+                    const Eigen::Vector3d& d1 = pos_d[v[1]];
+                    const Eigen::Vector3d& d2 = pos_d[v[2]];
+                    const Eigen::Vector3d e01 = d1 - d0, e02 = d2 - d0;
+                    const Eigen::Vector3d dn0 = e01.cross(e02);
+                    const double e01n = e01.norm(), e02n = e02.norm();
+                    const double M0 = std::max(
+                        {d0.cwiseAbs().maxCoeff(), d1.cwiseAbs().maxCoeff(), d2.cwiseAbs().maxCoeff()});
+                    const double cerr0 =
+                        64.0 * eps_r * (e01n * e02n + M0 * (e01n + e02n)) + 1e-290;
+                    inc_tris.push_back(IncTri{{{v[0], v[1], v[2]}}, std::nullopt, dn0, dn0.norm(), cerr0});
+                    for (const uint32_t x : v) {
+                        if (cand_round.count(x)) inc_of[x].push_back(ti);
+                    }
+                };
+                for (const auto& mp : made) reg_tri(mp.v);
+                for (const uint32_t pid : around) reg_tri(polys[pid].v);
+
+                const auto make_rounded = [&](const uint32_t id, const size_t terms) {
+                    const auto w = where_r.find(id);
+                    if (w == where_r.end()) return round_terms(pos[id], terms);
+                    Nz nz = w->second;
+                    size_t m = 0;
+                    for (size_t i = 1; i < nz.size(); ++i) {
+                        if (nz[i].second > nz[m].second) m = i;
+                    }
+                    Rat rest(0.);
+                    for (size_t i = 0; i < nz.size(); ++i) {
+                        if (i == m) continue;
+                        nz[i].second = round_terms(nz[i].second, terms);
+                        if (nz[i].second.get_sign() < 0) nz[i].second = Rat(0.);
+                        rest = rest + nz[i].second;
+                    }
+                    nz[m].second = Rat(1.) - rest;
+                    ExactPoint y = {{Rat(0.), Rat(0.), Rat(0.)}};
+                    for (const auto& [v, c] : nz) {
+                        for (int d = 0; d < 3; ++d) y[d] = y[d] + c * geo.Xq[s2][v][d];
+                    }
+                    return y;
+                };
+
+                const Rat k64_r(64.);
+                for (const uint32_t id : cand_round) {
+                    const size_t cur_limbs = limbs(pos[id]);
+                    for (const size_t terms : {size_t(4), size_t(8)}) {
+                        ExactPoint y = make_rounded(id, terms);
+                        if (limbs(y) >= cur_limbs || QPointEq()(y, pos[id])) break;
+                        if (occupied.count(y)) continue;
+                        const Eigen::Vector3d dy = to_d(y);
+                        Rat rem2(0.);
+                        for (int d = 0; d < 3; ++d) {
+                            const Rat dr = y[d] - pos[id][d];
+                            rem2 = rem2 + dr * dr;
+                        }
+                        const double rem_d = std::sqrt(
+                            std::pow((y[0] - pos[id][0]).to_double(), 2) +
+                            std::pow((y[1] - pos[id][1]).to_double(), 2) +
+                            std::pow((y[2] - pos[id][2]).to_double(), 2));
+                        bool ok = true;
+                        if (const auto it = inc_of.find(id); it != inc_of.end()) {
+                            for (const size_t ti : it->second) {
+                                const IncTri& T = inc_tris[ti];
+                                const ExactPoint& A = (T.v[0] == id) ? y : pos[T.v[0]];
+                                const ExactPoint& B = (T.v[1] == id) ? y : pos[T.v[1]];
+                                const ExactPoint& C = (T.v[2] == id) ? y : pos[T.v[2]];
+                                if (T.dn0_norm > T.cerr0 + 1e-100 && rem_d > 0.0) {
+                                    const Eigen::Vector3d& da = (T.v[0] == id) ? dy : pos_d[T.v[0]];
+                                    const Eigen::Vector3d& db = (T.v[1] == id) ? dy : pos_d[T.v[1]];
+                                    const Eigen::Vector3d& dc = (T.v[2] == id) ? dy : pos_d[T.v[2]];
+                                    const Eigen::Vector3d e1 = db - da, e2 = dc - da;
+                                    const Eigen::Vector3d dcr = e1.cross(e2);
+                                    const double e1n = e1.norm(), e2n = e2.norm();
+                                    const double M = std::max({
+                                        da.cwiseAbs().maxCoeff(),
+                                        db.cwiseAbs().maxCoeff(),
+                                        dc.cwiseAbs().maxCoeff()});
+                                    const double cerr =
+                                        64 * eps_r * (e1n * e2n + M * (e1n + e2n)) + 1e-290;
+                                    const double dcr_n = dcr.norm();
+                                    if (T.dn0_norm - T.cerr0 > 16.0 * rem_d * (e1n + e2n + 1e-300) &&
+                                        dcr.dot(T.dn0) >
+                                            cerr * T.dn0_norm + T.cerr0 * dcr_n + cerr * T.cerr0 +
+                                                32 * eps_r * dcr_n * T.dn0_norm) {
+                                        continue;
+                                    }
+                                }
+                                if (!T.n0) T.n0 = cross3(pos[T.v[0]], pos[T.v[1]], pos[T.v[2]]);
+                                const ExactPoint& tn0 = *T.n0;
+                                const ExactPoint n1 = cross3(A, B, C);
+                                const Rat dot =
+                                    n1[0] * tn0[0] + n1[1] * tn0[1] + n1[2] * tn0[2];
+                                if (dot.get_sign() <= 0) {
+                                    ok = false;
+                                    break;
+                                }
+                                const Rat n0_sq =
+                                    tn0[0] * tn0[0] + tn0[1] * tn0[1] + tn0[2] * tn0[2];
+                                Rat edge2(0.);
+                                for (int d = 0; d < 3; ++d) {
+                                    const Rat ab = pos[T.v[1]][d] - pos[T.v[0]][d];
+                                    const Rat ac = pos[T.v[2]][d] - pos[T.v[0]][d];
+                                    edge2 = edge2 + ab * ab + ac * ac;
+                                }
+                                if ((k64_r * rem2 * edge2) >= n0_sq) {
+                                    ok = false;
+                                    break;
+                                }
+                            }
+                        }
+                        if (!ok) continue;
+                        occupied.erase(pos[id]);
+                        pos[id] = std::move(y);
+                        pos_d[id] = dy;
+                        occupied.emplace(pos[id], id);
+                        rounded.insert(id);
+                        changed.emplace_back(id, dy);
+                        break;
+                    }
+                }
+            }
+        }
+
+        if (!rounded.empty()) {
+            for (auto& mp : made) {
+                for (const uint32_t x : mp.v) {
+                    if (rounded.count(x)) {
+                        mp.affine_tag = next_affine_tag++;
+                        break;
+                    }
+                }
+            }
+            for (const uint32_t id : around) {
+                if (!polys[id].alive) continue;
+                for (const uint32_t x : polys[id].v) {
+                    if (rounded.count(R(x))) {
+                        polys[id].affine_tag = next_affine_tag++;
+                        break;
+                    }
+                }
+            }
+        }
+        // after rounding: put any rounded vertex that landed strictly inside another edge into it,
+        // and cut any polygon that gained a corner past three
+        for (int pass = 0; pass < 4; ++pass) {
+            if (rounded.empty() || insert_on_edges(true) == 0) break;
+            split_poly_set(rounded);
+        }
+
+        // Exact local Hertel-Mehlhorn convex coplanar merging: fuse adjacent coplanar polygons of
+        // the same sheet and region whose union is convex (and drop collinear degree-2 vertices
+        // held by no other polygon), preventing polygon fragmentation across rem cuts and reverse
+        // un-bending while preserving exact geometry and topology.
+        if (!made.empty()) {
+            auto edge_key = [](const uint32_t a, const uint32_t b) {
+                return std::make_pair(std::min(a, b), std::max(a, b));
+            };
+            std::set<std::pair<uint32_t, uint32_t>> made_edges;
+            for (const auto& m : made) {
+                for (size_t i = 0; i < m.v.size(); ++i) {
+                    made_edges.insert(edge_key(m.v[i], m.v[(i + 1) % m.v.size()]));
+                }
+            }
+            std::vector<NewPoly> pool = std::move(made);
+            made.clear();
+            for (const uint32_t id : around) {
+                if (!polys[id].alive || polys[id].v.size() < 3) continue;
+                bool shares = false;
+                const auto& pv = polys[id].v;
+                for (size_t i = 0; i < pv.size() && !shares; ++i) {
+                    if (made_edges.count(edge_key(pv[i], pv[(i + 1) % pv.size()]))) shares = true;
+                }
+                if (shares) {
+                    polys[id].alive = false;
+                    pool.push_back(
+                        NewPoly{polys[id].v, polys[id].sheet, polys[id].region, polys[id].affine_tag});
+                }
+            }
+            const auto external_holds_edge = [&](const uint32_t u, const uint32_t w) {
+                const Eigen::Vector3d& du = pos_d[u];
+                auto ka = key(du - grid_pad(du)), kb = key(du + grid_pad(du));
+                for (int d = 0; d < 3; ++d) {
+                    ka[d] = std::max(ka[d], k_lo[d]);
+                    kb[d] = std::min(kb[d], k_hi[d]);
+                }
+                const auto want = edge_key(u, w);
+                for (int64_t x = ka[0]; x <= kb[0]; ++x) {
+                    for (int64_t y = ka[1]; y <= kb[1]; ++y) {
+                        for (int64_t z = ka[2]; z <= kb[2]; ++z) {
+                            const auto it = grid.find({{x, y, z}});
+                            if (it == grid.end()) continue;
+                            auto& bucket = it->second;
+                            size_t dead = 0;
+                            for (const uint32_t id : bucket) dead += !polys[id].alive;
+                            if (2 * dead > bucket.size()) {
+                                bucket.erase(
+                                    std::remove_if(
+                                        bucket.begin(),
+                                        bucket.end(),
+                                        [&](const uint32_t id) { return !polys[id].alive; }),
+                                    bucket.end());
+                            }
+                            for (const uint32_t id : bucket) {
+                                if (!polys[id].alive) continue;
+                                if (!boxes_meet({polys[id].lo, polys[id].hi}, {du, du})) continue;
+                                const auto& pv = polys[id].v;
+                                for (size_t i = 0; i < pv.size(); ++i) {
+                                    if (edge_key(pv[i], pv[(i + 1) % pv.size()]) == want) {
+                                        return true;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                return false;
+            };
+            const auto external_holds_vert = [&](const uint32_t u, const size_t skip_p) {
+                for (size_t i = 0; i < pool.size(); ++i) {
+                    if (i == skip_p || pool[i].v.size() < 3) continue;
+                    for (const uint32_t x : pool[i].v) {
+                        if (x == u) return true;
+                    }
+                }
+                const Eigen::Vector3d& du = pos_d[u];
+                auto ka = key(du - grid_pad(du)), kb = key(du + grid_pad(du));
+                for (int d = 0; d < 3; ++d) {
+                    ka[d] = std::max(ka[d], k_lo[d]);
+                    kb[d] = std::min(kb[d], k_hi[d]);
+                }
+                for (int64_t x = ka[0]; x <= kb[0]; ++x) {
+                    for (int64_t y = ka[1]; y <= kb[1]; ++y) {
+                        for (int64_t z = ka[2]; z <= kb[2]; ++z) {
+                            const auto it = grid.find({{x, y, z}});
+                            if (it == grid.end()) continue;
+                            auto& bucket = it->second;
+                            size_t dead = 0;
+                            for (const uint32_t id : bucket) dead += !polys[id].alive;
+                            if (2 * dead > bucket.size()) {
+                                bucket.erase(
+                                    std::remove_if(
+                                        bucket.begin(),
+                                        bucket.end(),
+                                        [&](const uint32_t id) { return !polys[id].alive; }),
+                                    bucket.end());
+                            }
+                            for (const uint32_t id : bucket) {
+                                if (!polys[id].alive) continue;
+                                if (!boxes_meet({polys[id].lo, polys[id].hi}, {du, du})) continue;
+                                for (const uint32_t vx : polys[id].v) {
+                                    if (vx == u) return true;
+                                }
+                            }
+                        }
+                    }
+                }
+                return false;
+            };
+            constexpr double eps_m = std::numeric_limits<double>::epsilon();
+            std::vector<uint32_t> pver(pool.size(), 0);
+            std::set<std::tuple<size_t, uint32_t, size_t, uint32_t>> tried_merge;
+            bool merged_any = true;
+            while (merged_any) {
+                merged_any = false;
+                std::map<std::pair<uint32_t, uint32_t>, std::vector<std::tuple<size_t, size_t, bool>>>
+                    edge_inc;
+                for (size_t pi = 0; pi < pool.size(); ++pi) {
+                    const auto& pv = pool[pi].v;
+                    if (pv.size() < 3) continue;
+                    for (size_t i = 0; i < pv.size(); ++i) {
+                        const uint32_t a = pv[i], b = pv[(i + 1) % pv.size()];
+                        edge_inc[edge_key(a, b)].emplace_back(pi, i, a < b);
+                    }
+                }
+                for (const auto& [ek, inc] : edge_inc) {
+                    if (inc.size() != 2) continue;
+                    auto [p, ip, dir_p] = inc[0];
+                    auto [q, iq, dir_q] = inc[1];
+                    if (p == q || dir_p == dir_q) continue;
+                    if (p > q) {
+                        std::swap(p, q);
+                        std::swap(ip, iq);
+                        std::swap(dir_p, dir_q);
+                    }
+                    if (pool[p].sheet != pool[q].sheet || pool[p].region != pool[q].region ||
+                        (forward && pool[p].affine_tag != pool[q].affine_tag)) {
+                        continue;
+                    }
+                    const auto& vp = pool[p].v;
+                    const auto& vq = pool[q].v;
+                    if (vp.size() + vq.size() - 2 > 24) continue;
+                    if (!tried_merge.emplace(p, pver[p], q, pver[q]).second) continue;
+                    const uint32_t a = vp[ip], b = vp[(ip + 1) % vp.size()];
+                    if (!(vq[iq] == b && vq[(iq + 1) % vq.size()] == a)) continue;
+                    // Share only vertices a and b
+                    bool extra_shared = false;
+                    for (const uint32_t x : vp) {
+                        if (x == a || x == b) continue;
+                        for (const uint32_t y : vq) {
+                            if (x == y) {
+                                extra_shared = true;
+                                break;
+                            }
+                        }
+                        if (extra_shared) break;
+                    }
+                    if (extra_shared) continue;
+
+                    // Fast double coplanarity & convexity filter before exact GMP checks
+                    Eigen::Vector3d dNp = Eigen::Vector3d::Zero();
+                    for (size_t i = 0; i < vp.size(); ++i) {
+                        const Eigen::Vector3d& P0 = pos_d[vp[i]];
+                        const Eigen::Vector3d& P1 = pos_d[vp[(i + 1) % vp.size()]];
+                        dNp += P0.cross(P1);
+                    }
+                    const double dNp_n = dNp.norm();
+                    if (dNp_n > 1e-200) {
+                        int d_dom = 0;
+                        if (std::abs(dNp[1]) > std::abs(dNp[d_dom])) d_dom = 1;
+                        if (std::abs(dNp[2]) > std::abs(dNp[d_dom])) d_dom = 2;
+                        const double d_sn = dNp[d_dom] >= 0.0 ? 1.0 : -1.0;
+                        const int du1 = (d_dom + 1) % 3, du2 = (d_dom + 2) % 3;
+                        const Eigen::Vector3d& dA0 = pos_d[vp[0]];
+                        bool d_ok = true;
+                        for (const uint32_t x : vq) {
+                            const Eigen::Vector3d& dx = pos_d[x];
+                            const double M = std::max(dA0.cwiseAbs().maxCoeff(), dx.cwiseAbs().maxCoeff());
+                            const double dxn = (dx - dA0).norm();
+                            const double tol = 64.0 * eps_m * (dNp_n * dxn + M * dNp_n + M * dxn) + 1e-280;
+                            if (std::abs((dx - dA0).dot(dNp)) > tol) {
+                                d_ok = false;
+                                break;
+                            }
+                        }
+                        if (!d_ok) continue;
+                        // Check the two splice corners in doubles first
+                        const auto d_turn_ok = [&](const uint32_t ua, const uint32_t ub, const uint32_t uc) {
+                            const Eigen::Vector3d &PA = pos_d[ua], &PB = pos_d[ub], &PC = pos_d[uc];
+                            const double ux = PB[du1] - PA[du1], uy = PB[du2] - PA[du2];
+                            const double vx = PC[du1] - PA[du1], vy = PC[du2] - PA[du2];
+                            const double cr = d_sn * (ux * vy - uy * vx);
+                            const double M = std::max({
+                                PA.cwiseAbs().maxCoeff(),
+                                PB.cwiseAbs().maxCoeff(),
+                                PC.cwiseAbs().maxCoeff()});
+                            const double un = std::hypot(ux, uy), vn = std::hypot(vx, vy);
+                            const double tol = 64.0 * eps_m * (un * vn + M * (un + vn)) + 1e-280;
+                            return cr >= -tol;
+                        };
+                        const uint32_t p_prev = vp[(ip + vp.size() - 1) % vp.size()];
+                        const uint32_t p_next = vp[(ip + 2) % vp.size()];
+                        const uint32_t q_prev = vq[(iq + vq.size() - 1) % vq.size()];
+                        const uint32_t q_next = vq[(iq + 2) % vq.size()];
+                        if (!d_turn_ok(p_prev, a, q_next) || !d_turn_ok(q_prev, b, p_next)) {
+                            continue;
+                        }
+                    }
+
+                    // Find 3 non-collinear corners of vp
+                    const uint32_t A0 = vp[0], A1 = vp[1];
+                    uint32_t A2 = A0;
+                    for (size_t k2 = 2; k2 < vp.size(); ++k2) {
+                        if (!collinear(pos[A0], pos[A1], pos[vp[k2]])) {
+                            A2 = vp[k2];
+                            break;
+                        }
+                    }
+                    if (A2 == A0) continue;
+                    if (external_holds_edge(a, b)) continue;
+                    bool coplanar = true;
+                    for (const uint32_t x : vq) {
+                        if (x == A0 || x == A1 || x == A2) continue;
+                        if (exact_det_sign(pos[A0], pos[A1], pos[A2], pos[x]) != 0) {
+                            coplanar = false;
+                            break;
+                        }
+                    }
+                    for (const uint32_t x : vp) {
+                        if (!coplanar) break;
+                        if (x == A0 || x == A1 || x == A2) continue;
+                        if (exact_det_sign(pos[A0], pos[A1], pos[A2], pos[x]) != 0) {
+                            coplanar = false;
+                            break;
+                        }
+                    }
+                    if (!coplanar) continue;
+
+                    // Dominant projection plane of vp's Newell normal (filtered, exact fallback)
+                    double dNp_err = 0.0;
+                    for (size_t i = 0; i < vp.size(); ++i) {
+                        const Eigen::Vector3d& P0 = pos_d[vp[i]];
+                        const Eigen::Vector3d& P1 = pos_d[vp[(i + 1) % vp.size()]];
+                        const double M = std::max(P0.cwiseAbs().maxCoeff(), P1.cwiseAbs().maxCoeff());
+                        dNp_err += 16.0 * eps_m * M * M +
+                                   4.0 * eps_m * double(vp.size()) *
+                                       P0.cross(P1).cwiseAbs().maxCoeff() +
+                                   1e-290;
+                    }
+                    int dom = 0;
+                    for (int d = 1; d < 3; ++d) {
+                        if (std::abs(dNp[d]) > std::abs(dNp[dom])) dom = d;
+                    }
+                    int sn = 0;
+                    double other_np = 0.0;
+                    for (int d = 0; d < 3; ++d) {
+                        if (d != dom) other_np = std::max(other_np, std::abs(dNp[d]) + dNp_err);
+                    }
+                    if (std::abs(dNp[dom]) - dNp_err > other_np &&
+                        std::abs(dNp[dom]) > 2.0 * dNp_err) {
+                        sn = dNp[dom] > 0.0 ? 1 : -1;
+                    } else {
+                        Rat Np[3] = {Rat(0.), Rat(0.), Rat(0.)};
+                        for (size_t i = 0; i < vp.size(); ++i) {
+                            const QPoint& P0 = pos[vp[i]];
+                            const QPoint& P1 = pos[vp[(i + 1) % vp.size()]];
+                            Np[0] = Np[0] + (P0[1] * P1[2] - P0[2] * P1[1]);
+                            Np[1] = Np[1] + (P0[2] * P1[0] - P0[0] * P1[2]);
+                            Np[2] = Np[2] + (P0[0] * P1[1] - P0[1] * P1[0]);
+                        }
+                        dom = 0;
+                        for (int d = 1; d < 3; ++d) {
+                            if (abs(Np[d]) > abs(Np[dom])) dom = d;
+                        }
+                        sn = Np[dom].get_sign();
+                    }
+                    if (sn == 0) continue;
+                    const int u1 = (dom + 1) % 3, u2 = (dom + 2) % 3;
+                    double dAq = 0.0, dAq_err = 0.0;
+                    for (size_t i = 0; i < vq.size(); ++i) {
+                        const Eigen::Vector3d& Q0 = pos_d[vq[i]];
+                        const Eigen::Vector3d& Q1 = pos_d[vq[(i + 1) % vq.size()]];
+                        const double cr = Q0[u1] * Q1[u2] - Q0[u2] * Q1[u1];
+                        dAq += cr;
+                        const double M = std::max(Q0.cwiseAbs().maxCoeff(), Q1.cwiseAbs().maxCoeff());
+                        dAq_err +=
+                            16.0 * eps_m * M * M + 4.0 * eps_m * double(vq.size()) * std::abs(cr) + 1e-290;
+                    }
+                    int aq_sn = 0;
+                    if (std::abs(dAq) > 2.0 * dAq_err) {
+                        aq_sn = dAq > 0.0 ? 1 : -1;
+                    } else {
+                        Rat Aq(0.);
+                        for (size_t i = 0; i < vq.size(); ++i) {
+                            const QPoint& Q0 = pos[vq[i]];
+                            const QPoint& Q1 = pos[vq[(i + 1) % vq.size()]];
+                            Aq = Aq + (Q0[u1] * Q1[u2] - Q0[u2] * Q1[u1]);
+                        }
+                        aq_sn = Aq.get_sign();
+                    }
+                    if (aq_sn != sn) continue;
+
+                    std::vector<uint32_t> L;
+                    L.reserve(vp.size() + vq.size() - 2);
+                    L.push_back(a);
+                    for (size_t step_q = 2; step_q <= vq.size(); ++step_q) {
+                        L.push_back(vq[(iq + step_q) % vq.size()]);
+                    }
+                    for (size_t step_p = 2; step_p < vp.size(); ++step_p) {
+                        L.push_back(vp[(ip + step_p) % vp.size()]);
+                    }
+                    const auto turn2d = [&](const uint32_t u_a,
+                                            const uint32_t u_b,
+                                            const uint32_t u_c) {
+                        const Eigen::Vector3d &dA = pos_d[u_a], &dB = pos_d[u_b], &dC = pos_d[u_c];
+                        const double ux = dB[u1] - dA[u1], uy = dB[u2] - dA[u2];
+                        const double vx = dC[u1] - dA[u1], vy = dC[u2] - dA[u2];
+                        const double cr = double(sn) * (ux * vy - uy * vx);
+                        const double M = std::max({
+                            dA.cwiseAbs().maxCoeff(),
+                            dB.cwiseAbs().maxCoeff(),
+                            dC.cwiseAbs().maxCoeff()});
+                        const double un = std::hypot(ux, uy), vn = std::hypot(vx, vy);
+                        const double tol = 32.0 * eps_m * (un * vn + M * (un + vn)) + 1e-285;
+                        if (cr > tol) return 1;
+                        if (cr < -tol) return -1;
+                        const QPoint &PA = pos[u_a], &PB = pos[u_b], &PC = pos[u_c];
+                        return sn * ((PB[u1] - PA[u1]) * (PC[u2] - PA[u2]) -
+                                     (PB[u2] - PA[u2]) * (PC[u1] - PA[u1]))
+                                        .get_sign();
+                    };
+                    bool convex_ok = true;
+                    size_t pos_turns = 0;
+                    for (size_t r = 0; r < L.size(); ++r) {
+                        const int tr = turn2d(
+                            L[(r + L.size() - 1) % L.size()], L[r], L[(r + 1) % L.size()]);
+                        if (tr < 0) {
+                            convex_ok = false;
+                            break;
+                        }
+                        if (tr > 0) ++pos_turns;
+                    }
+                    if (!convex_ok || pos_turns < 3) continue;
+
+                    pool[q].v.clear();
+                    // Drop collinear degree-2 endpoints a or b if held by no other polygon
+                    for (const uint32_t end_v : {a, b}) {
+                        if (L.size() <= 3) break;
+                        const auto it_e = std::find(L.begin(), L.end(), end_v);
+                        if (it_e == L.end()) continue;
+                        const size_t idx = size_t(it_e - L.begin());
+                        if (turn2d(
+                                L[(idx + L.size() - 1) % L.size()],
+                                L[idx],
+                                L[(idx + 1) % L.size()]) == 0 &&
+                            !external_holds_vert(end_v, p)) {
+                            L.erase(it_e);
+                        }
+                    }
+                    pool[p].v = std::move(L);
+                    ++pver[p];
+                    merged_any = true;
+                    break;
+                }
+            }
+            for (auto& mp : pool) {
+                if (mp.v.size() >= 3) made.push_back(std::move(mp));
+            }
+        }
+        for (auto& m : made) {
+            Poly P;
+            P.v = std::move(m.v);
+            P.sheet = m.sheet;
+            P.region = m.region;
+            P.affine_tag = m.affine_tag;
+            polys.push_back(std::move(P));
+            insert(uint32_t(polys.size() - 1));
+        }
+    }
+    // the output: convex polygons triangulated on their corners alone (triangulate_convex: no
+    // Steiner vertex, no flat triangle, no corner inside a diagonal)
+    VolumeSurfaceMesh out;
+    std::unordered_map<uint32_t, uint32_t> new_id;
+    std::vector<ExactPoint> out_pos;
+    const auto vid = [&](const uint32_t v) {
+        const auto [it, fresh] = new_id.emplace(v, uint32_t(out_pos.size()));
+        if (fresh) out_pos.push_back(pos[v]);
+        return it->second;
+    };
+    for (const Poly& P : polys) {
+        if (!P.alive || P.v.size() < 3) continue;
+        ++st.polygons_out;
+        if (P.v.size() == 3) {
+            // a flat triangle (its corners on one line) has no area: not one of the output's
+            if (!collinear(pos[P.v[0]], pos[P.v[1]], pos[P.v[2]])) {
+                out.triangles.push_back({{{vid(P.v[0]), vid(P.v[1]), vid(P.v[2])}}, P.sheet, P.region});
+            }
+            continue;
+        }
+        ++st.polygons_out_large;
+        for (const auto& t : triangulate_convex(P.v, pos)) {
+            out.triangles.push_back({{{vid(t[0]), vid(t[1]), vid(t[2])}}, P.sheet, P.region});
+        }
+    }
+    constexpr int kBaseTail = 1;
+    std::vector<ExactPoint> rem = out_pos;
+    std::vector<ExactPoint> emit_pos(out_pos.size());
+    out.vertices.resize(out_pos.size());
+    const auto has_rem = [](const ExactPoint& r) {
+        return r[0].get_sign() != 0 || r[1].get_sign() != 0 || r[2].get_sign() != 0;
+    };
+    const auto extend_tail = [&](const size_t u, const int count) {
+        VolumePoint& p = out.vertices[u];
+        ExactPoint& r = rem[u];
+        for (int t = 0; t < count && has_rem(r); ++t) {
+            const Eigen::Vector3d term = to_d(r);
+            if ((term.array() == 0.0).all()) break;
+            p.tail.push_back(term);
+            for (int d = 0; d < 3; ++d) {
+                const Rat qterm(term[d]);
+                r[d] = r[d] - qterm;
+                emit_pos[u][d] = emit_pos[u][d] + qterm;
+            }
+        }
+    };
+    for (size_t u = 0; u < out_pos.size(); ++u) {
+        out.vertices[u].position = to_d(rem[u]);
+        for (int d = 0; d < 3; ++d) {
+            const Rat q0(out.vertices[u].position[d]);
+            emit_pos[u][d] = q0;
+            rem[u][d] = rem[u][d] - q0;
+        }
+        extend_tail(u, kBaseTail);
+    }
+    // Ensure emitted expansions never collide on distinct vertices and keep every sliver
+    // triangle's truncation residual well below its altitude (|rem| < h_T / 8) and oriented.
+    {
+        const auto cross_out = [](const ExactPoint& a, const ExactPoint& b, const ExactPoint& c) {
+            Rat ab[3], ac[3];
+            for (int d = 0; d < 3; ++d) {
+                ab[d] = b[d] - a[d];
+                ac[d] = c[d] - a[d];
+            }
+            return ExactPoint{{
+                ab[1] * ac[2] - ab[2] * ac[1],
+                ab[2] * ac[0] - ab[0] * ac[2],
+                ab[0] * ac[1] - ab[1] * ac[0]}};
+        };
+        constexpr double eps_out = std::numeric_limits<double>::epsilon();
+        const Rat k64(64.);
+        for (int pass = 0; pass < 4; ++pass) {
+            std::set<size_t> need_more;
+            std::unordered_map<QPoint, size_t, QPointHash, QPointEq> seen_emit;
+            seen_emit.reserve(emit_pos.size());
+            for (size_t u = 0; u < emit_pos.size(); ++u) {
+                const auto [it, fresh] = seen_emit.emplace(emit_pos[u], u);
+                if (!fresh) {
+                    if (has_rem(rem[u])) need_more.insert(u);
+                    if (has_rem(rem[it->second])) need_more.insert(it->second);
+                }
+            }
+            for (const auto& T : out.triangles) {
+                const size_t a = T.v[0], b = T.v[1], c = T.v[2];
+                if (!has_rem(rem[a]) && !has_rem(rem[b]) && !has_rem(rem[c])) continue;
+                const Eigen::Vector3d& da = out.vertices[a].position;
+                const Eigen::Vector3d& db = out.vertices[b].position;
+                const Eigen::Vector3d& dc = out.vertices[c].position;
+                const Eigen::Vector3d e1 = db - da, e2 = dc - da;
+                const double e1n = e1.norm(), e2n = e2.norm();
+                const double M = std::max({
+                    da.cwiseAbs().maxCoeff(),
+                    db.cwiseAbs().maxCoeff(),
+                    dc.cwiseAbs().maxCoeff()});
+                const double cerr = 64 * eps_out * (e1n * e2n + M * (e1n + e2n)) + 1e-200;
+                if (e1.cross(e2).norm() > cerr) continue;
+
+                const ExactPoint n0 = cross_out(out_pos[a], out_pos[b], out_pos[c]);
+                const ExactPoint n1 = cross_out(emit_pos[a], emit_pos[b], emit_pos[c]);
+                const Rat dot = n1[0] * n0[0] + n1[1] * n0[1] + n1[2] * n0[2];
+                bool bad = dot.get_sign() <= 0;
+                if (!bad) {
+                    const Rat n0_sq = n0[0] * n0[0] + n0[1] * n0[1] + n0[2] * n0[2];
+                    Rat edge2(0.);
+                    for (int d = 0; d < 3; ++d) {
+                        const Rat ab = out_pos[b][d] - out_pos[a][d];
+                        const Rat ac = out_pos[c][d] - out_pos[a][d];
+                        edge2 = edge2 + ab * ab + ac * ac;
+                    }
+                    Rat rem2(0.);
+                    for (const size_t u : {a, b, c}) {
+                        const Rat r2 =
+                            rem[u][0] * rem[u][0] + rem[u][1] * rem[u][1] + rem[u][2] * rem[u][2];
+                        if (r2 > rem2) rem2 = r2;
+                    }
+                    bad = (k64 * rem2 * edge2) >= n0_sq;
+                }
+                if (bad) {
+                    for (const size_t u : {a, b, c}) {
+                        if (has_rem(rem[u])) need_more.insert(u);
+                    }
+                }
+            }
+            if (need_more.empty()) break;
+            for (const size_t u : need_more) extend_tail(u, 4);
+        }
+        // Any pair separated below IEEE-754 subnormal minimum (~5e-324) has identical finite
+        // double expansions: merge them so no duplicate vertex or zero-area needle is emitted.
+        std::unordered_map<QPoint, uint32_t, QPointHash, QPointEq> final_canon;
+        final_canon.reserve(emit_pos.size());
+        std::vector<uint32_t> out_rep(emit_pos.size(), 0);
+        uint32_t n_unique = 0;
+        for (size_t u = 0; u < emit_pos.size(); ++u) {
+            const auto [it, fresh] = final_canon.emplace(emit_pos[u], n_unique);
+            if (fresh) ++n_unique;
+            out_rep[u] = it->second;
+        }
+        if (n_unique != out.vertices.size()) {
+            std::vector<VolumePoint> unique_verts(n_unique);
+            std::vector<ExactPoint> unique_emit(n_unique);
+            std::vector<char> placed_u(n_unique, 0);
+            for (size_t u = 0; u < emit_pos.size(); ++u) {
+                const uint32_t r = out_rep[u];
+                if (!placed_u[r]) {
+                    placed_u[r] = 1;
+                    unique_verts[r] = std::move(out.vertices[u]);
+                    unique_emit[r] = std::move(emit_pos[u]);
+                }
+            }
+            out.vertices = std::move(unique_verts);
+            std::vector<VolumeSurfaceMesh::Triangle> kept_tris;
+            kept_tris.reserve(out.triangles.size());
+            for (auto& T : out.triangles) {
+                const uint32_t a = out_rep[T.v[0]], b = out_rep[T.v[1]], c = out_rep[T.v[2]];
+                if (a == b || b == c || c == a) continue;
+                if (collinear(unique_emit[a], unique_emit[b], unique_emit[c])) continue;
+                T.v = {{a, b, c}};
+                kept_tris.push_back(T);
+            }
+            out.triangles = std::move(kept_tris);
+        }
+    }
+    for (const auto& p : out.vertices) st.tailed += !p.tail.empty();
+    st.vertices_out = out.vertices.size();
+    st.triangles_out = out.triangles.size();
+    st.seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_start).count();
+    if (stats_out) *stats_out = st;
+    return out;
 }
 
 } // namespace wmtk::components::tracking

@@ -334,8 +334,8 @@ void map_volume_points(
         std::vector<double> row;
         for (double x; ss >> x;) row.push_back(x);
         if (row.empty()) continue;
-        if (row.size() != 3 && row.size() != 5) {
-            log_and_throw_error("{}: `x y z` or `tet b0 b1 b2 b3` per line", points_path);
+        if (row.size() != 5 && (row.size() < 3 || row.size() % 3 != 0)) {
+            log_and_throw_error("{}: `x y z [x y z]...` or `tet b0 b1 b2 b3` per line", points_path);
         }
         rows.push_back(std::move(row));
     }
@@ -381,12 +381,21 @@ void map_volume_points(
     const VolumeMap map = load_map(h, json_params, root);
     std::vector<VolumePoint> pts;
     for (const auto& r : rows) {
-        if (r.size() != 3) log_and_throw_error("{}: mixed point kinds", points_path);
-        pts.push_back({Eigen::Vector3d(r[0], r[1], r[2]), VolumePoint::kAnyRegion});
+        if (r.size() == 5) log_and_throw_error("{}: mixed point kinds", points_path);
+        VolumePoint p;
+        p.position = Eigen::Vector3d(r[0], r[1], r[2]);
+        // further terms (VolumePoint::tail), as map_volume_surfaces writes them
+        for (size_t k = 3; k + 2 < r.size(); k += 3) p.tail.emplace_back(r[k], r[k + 1], r[k + 2]);
+        pts.push_back(std::move(p));
     }
     const auto there = forward ? map.to_output(pts) : map.to_input(pts);
     for (const VolumePoint& p : there) {
         out << p.position[0] << " " << p.position[1] << " " << p.position[2];
+        if (json_params.contains("write_tails") && json_params["write_tails"].get<bool>()) {
+            for (const auto& t : p.tail) out << " " << t[0] << " " << t[1] << " " << t[2];
+            out << "\n";
+            continue;
+        }
         if (p.region != VolumePoint::kAnyRegion) {
             for (const int64_t t : map.history().regions[p.region]) out << " " << t;
         }
@@ -394,6 +403,125 @@ void map_volume_points(
     }
     log_stats(map);
     logger().info("{} points mapped, written to {}", pts.size(), output_points);
+}
+
+
+VolumeSurfaceMesh read_volume_surface(const std::string& path)
+{
+    std::ifstream in(path);
+    if (!in) log_and_throw_error("Could not read {}", path);
+    VolumeSurfaceMesh s;
+    std::string line;
+    while (std::getline(in, line)) {
+        line = line.substr(0, line.find('#'));
+        std::istringstream ss(line);
+        std::string kind;
+        if (!(ss >> kind)) continue;
+        if (kind == "v") {
+            std::vector<double> x;
+            for (double d; ss >> d;) x.push_back(d);
+            if (x.size() < 3 || x.size() % 3 != 0) log_and_throw_error("{}: `v x y z [x y z]...`", path);
+            VolumePoint p;
+            p.position = Eigen::Vector3d(x[0], x[1], x[2]);
+            for (size_t k = 3; k < x.size(); k += 3) p.tail.emplace_back(x[k], x[k + 1], x[k + 2]);
+            s.vertices.push_back(std::move(p));
+        } else if (kind == "f") {
+            int64_t a, b, c, sheet, region = -1;
+            if (!(ss >> a >> b >> c >> sheet)) log_and_throw_error("{}: `f a b c sheet [region]`", path);
+            ss >> region;
+            VolumeSurfaceMesh::Triangle t;
+            t.v = {{uint32_t(a), uint32_t(b), uint32_t(c)}};
+            t.sheet = uint32_t(sheet);
+            t.region = region < 0 ? VolumePoint::kAnyRegion : uint32_t(region);
+            s.triangles.push_back(t);
+        } else {
+            log_and_throw_error("{}: lines are `v ...` or `f ...`", path);
+        }
+    }
+    for (const auto& t : s.triangles) {
+        for (const uint32_t v : t.v) {
+            if (v >= s.vertices.size()) log_and_throw_error("{}: a triangle's vertex out of range", path);
+        }
+    }
+    return s;
+}
+
+void write_volume_surface(const VolumeSurfaceMesh& s, const std::string& path)
+{
+    std::ofstream out(path);
+    if (!out) log_and_throw_error("Could not write {}", path);
+    out.precision(17);
+    const bool obj = path.size() > 4 && path.substr(path.size() - 4) == ".obj";
+    for (const auto& p : s.vertices) {
+        out << "v " << p.position[0] << " " << p.position[1] << " " << p.position[2];
+        if (!obj) {
+            for (const auto& t : p.tail) out << " " << t[0] << " " << t[1] << " " << t[2];
+        }
+        out << "\n";
+    }
+    if (obj) {
+        std::map<uint32_t, std::vector<size_t>> by_sheet;
+        for (size_t i = 0; i < s.triangles.size(); ++i) by_sheet[s.triangles[i].sheet].push_back(i);
+        for (const auto& [sheet, ts] : by_sheet) {
+            out << "g sheet_" << sheet << "\n";
+            for (const size_t i : ts) {
+                const auto& t = s.triangles[i];
+                out << "f " << t.v[0] + 1 << " " << t.v[1] + 1 << " " << t.v[2] + 1 << "\n";
+            }
+        }
+        return;
+    }
+    for (const auto& t : s.triangles) {
+        out << "f " << t.v[0] << " " << t.v[1] << " " << t.v[2] << " " << t.sheet << " "
+            << (t.region == VolumePoint::kAnyRegion ? int64_t(-1) : int64_t(t.region)) << "\n";
+    }
+}
+
+void map_volume_surfaces(
+    const history::SurfaceHistory& h,
+    const nlohmann::json& json_params,
+    const std::filesystem::path& root)
+{
+    using wmtk::utils::resolve_path;
+    const std::string points_path = resolve_path(root, json_params["points"]).string();
+    const std::string output_points = json_params["output_points"];
+    if (output_points.empty()) log_and_throw_error("map_volume_surfaces: output_points is required");
+    const VolumeSurfaceMesh in = read_volume_surface(points_path);
+    const bool forward = json_params["direction"] == "to_output";
+    const VolumeMap map = load_map(h, json_params, root);
+    VolumeSurfaceStats st;
+    const VolumeSurfaceMesh out = forward ? map.surfaces_to_output(in, &st) : map.surfaces_to_input(in, &st);
+    write_volume_surface(out, output_points);
+    nlohmann::json report = {
+        {"vertices_in", st.vertices_in},
+        {"triangles_in", st.triangles_in},
+        {"vertices_out", st.vertices_out},
+        {"triangles_out", st.triangles_out},
+        {"polygons_out", st.polygons_out},
+        {"polygons_out_large", st.polygons_out_large},
+        {"ops_touched", st.ops_touched},
+        {"pieces_mapped", st.pieces_mapped},
+        {"ops_failed", st.ops_failed},
+        {"inconsistent_vertices", st.inconsistent_vertices},
+        {"inserted_on_edges", st.inserted_on_edges},
+        {"tailed", st.tailed},
+        {"seconds", st.seconds},
+        {"stats", stats_report(map.stats())}};
+    std::ofstream js(output_points + ".json");
+    js << report.dump(2) << "\n";
+    log_stats(map);
+    logger().info(
+        "surfaces: {} triangles in, {} out ({} polygons, {} with more than three corners), {} "
+        "operations touched, {} failed, {} vertices placed apart, in {:.3}s; written to {}",
+        st.triangles_in,
+        st.triangles_out,
+        st.polygons_out,
+        st.polygons_out_large,
+        st.ops_touched,
+        st.ops_failed,
+        st.inconsistent_vertices,
+        st.seconds,
+        output_points);
 }
 
 } // namespace wmtk::components::tracking
