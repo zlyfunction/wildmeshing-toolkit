@@ -845,19 +845,36 @@ the one it ends at.
     meeting none of the moving cones is left whole. Watertight: vertices of one
     exact point are one vertex (by an exact hash), and a vertex that lands inside an edge of
     another polygon -- a neighbour's cut on a shared edge, a seam between sheets -- goes into
-    that edge, exactly, so no polygon has a corner inside another's edge. Bounded: a vertex an
-    operation made or moved whose rationals grow past 16 limbs is rounded in its tet's
-    barycentric coordinates (4 doubles each, in a canonical order: the same in every tet it is
-    in, a zero kept zero, so it stays on the faces it is on), never an untouched one; a polygon
-    of more than three corners holding a rounded vertex is cut into triangles, so every polygon
-    stays exactly planar. Output: polygons triangulated on their corners alone
-    (`triangulate_convex`: no Steiner vertex, no flat triangle, no corner inside a diagonal).
+    that edge, exactly, so no polygon has a corner inside another's edge. Cones directly: where
+    every pair of an operation is a real radial pair on the history's own exact positions, with
+    patches that do not overlap, its map is affine on each cone from the centre over a cell of
+    the patch and the identity on the cones over the faces it keeps, whatever the tets inside;
+    polygons are then cut against the moving cones only (their union taken as one star-shaped
+    region, so no polygon outside is cut by a plane between two cones), not against the tets
+    before and after. Merged back: after each operation, neighbouring polygons of one sheet and
+    region that are coplanar and whose union is convex are fused, exactly (Hertel-Mehlhorn), and
+    a corner on a straight edge that no other polygon holds is dropped. Going to the output only
+    polygons of one affine piece are fused -- each polygon carries the piece it lies in
+    (`affine_tag`), and keeps it where the operation left all its corners in place -- so every
+    output polygon still lies in one piece of every map it went through; going back, coplanar
+    neighbours are fused whatever their pieces, which undoes the bends. Bounded: a vertex an
+    operation made or moved whose rationals grow past 32 limbs (`kLimbs`) is rounded in its
+    tet's barycentric coordinates (in a canonical order: the same in every tet it is in, a zero
+    kept zero, so it stays on the faces it is on), never an untouched one. Polygons holding such
+    a vertex are first triangulated on the exact points, and a rounding is accepted only into a
+    point no other vertex holds, keeping every triangle around it turned as before and moving
+    it well below each one's height; otherwise the vertex stays exact. Regions: a surface vertex
+    on an interface between regions (exactly, or within the slack of its representation) is not
+    tied to either region by the point map; a surface's regions are its triangles'. Output:
+    polygons triangulated on their corners alone (`triangulate_convex`, exact ear clipping in the
+    plane the polygon's Newell normal is most along: a corner is cut only if it turns the
+    polygon's way and no other corner is in or on its triangle), vertices written as doubles
+    plus as many further terms as keep every vertex apart and every triangle turned its way.
     `VolumeSurfaceStats`: polygons and triangles out, operations touched, pieces mapped,
     operations whose map has no polygon map, vertices two pieces placed apart (none), vertices
-    put into edges. Cost: the output's complexity is the image's -- a plane is bent once per
-    affine piece of each operation it crosses -- so a plane through tetwild's 217019 (3,357
-    operations) is about 76,000 polygons after 1,000 of them; merging coplanar pieces an
-    operation left unmoved back together is not done yet.
+    put into edges, vertices written with further terms. Cost: the output's complexity is the
+    image's -- a plane is bent once per affine piece of each operation it crosses that moves
+    it. B2-COST
   - **Lazily, and kept.** An operation's map is built when points first go through it, and
     kept for later calls up to `VolumeMapOptions::cache_bytes` (256 MB; 0 keeps none). The
     points are found in an operation's tets through a grid over the operations' boxes. On
@@ -915,6 +932,12 @@ the one it ends at.
   trip; the report holds it, on both routes (on the memory route the volume history is bytes
   and the meshes are keys of the call's). Without `tet_mesh` it builds every operation's map.
   `map_volume` (file route only) maps a file of points, `x y z` or `tet b0 b1 b2 b3`.
+  `map_volume_surfaces` (file route only) maps surfaces: `points` is a `.vsurf` file -- lines
+  `v x y z` followed by any further terms of the point, three numbers each, and
+  `f a b c sheet [region]` (0-based corners; region -1 or left out for any) -- and `direction` is
+  `to_output` or `to_input`. It writes `output_points` as `.vsurf` with the further terms,
+  or, for a name ending in `.obj`, as an OBJ grouped by sheet (doubles only), and next to it
+  `<output_points>.json`: the `VolumeSurfaceStats` above, the seconds, and the map's stats.
 - **Known limitations.**
   - **Round trips on coarse inputs** (resolved). With the positions in doubles, tetwild's and
     simwild's tets around vertices not rounded yet were flat or turned over at the roundings

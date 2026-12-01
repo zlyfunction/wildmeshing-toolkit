@@ -328,11 +328,22 @@ void map_volume_points(
     if (!in) log_and_throw_error("Could not read {}", points_path);
     std::vector<std::vector<double>> rows;
     std::string line;
+    const auto parse_doubles_line = [](const char* p) {
+        std::vector<double> out;
+        while (*p) {
+            while (*p == ' ' || *p == '\t' || *p == '\r') ++p;
+            if (!*p) break;
+            char* end = nullptr;
+            const double d = std::strtod(p, &end);
+            if (end == p) break;
+            out.push_back(d);
+            p = end;
+        }
+        return out;
+    };
     while (std::getline(in, line)) {
         line = line.substr(0, line.find('#'));
-        std::istringstream ss(line);
-        std::vector<double> row;
-        for (double x; ss >> x;) row.push_back(x);
+        std::vector<double> row = parse_doubles_line(line.c_str());
         if (row.empty()) continue;
         if (row.size() != 5 && (row.size() < 3 || row.size() % 3 != 0)) {
             log_and_throw_error("{}: `x y z [x y z]...` or `tet b0 b1 b2 b3` per line", points_path);
@@ -418,8 +429,19 @@ VolumeSurfaceMesh read_volume_surface(const std::string& path)
         std::string kind;
         if (!(ss >> kind)) continue;
         if (kind == "v") {
+            const char* p_str = line.c_str();
+            while (*p_str == ' ' || *p_str == '\t' || *p_str == '\r') ++p_str;
+            if (*p_str == 'v') ++p_str;
             std::vector<double> x;
-            for (double d; ss >> d;) x.push_back(d);
+            while (*p_str) {
+                while (*p_str == ' ' || *p_str == '\t' || *p_str == '\r') ++p_str;
+                if (!*p_str) break;
+                char* end = nullptr;
+                const double d = std::strtod(p_str, &end);
+                if (end == p_str) log_and_throw_error("{}: `v x y z [x y z]...`", path);
+                x.push_back(d);
+                p_str = end;
+            }
             if (x.size() < 3 || x.size() % 3 != 0) log_and_throw_error("{}: `v x y z [x y z]...`", path);
             VolumePoint p;
             p.position = Eigen::Vector3d(x[0], x[1], x[2]);

@@ -649,7 +649,8 @@ struct PieceContext
 };
 
 /// Fast error-bounded double filter for sign of qdet(a, b, c, d), accounting for 0.5-ulp rounding
-/// of to_d() on each input point; falls back to exact qdet when within the rounding bound.
+/// of to_d() on each input point; falls back to zero-allocation exact mpz determinant sign when
+/// within the rounding bound.
 int exact_det_sign(const QPoint& a, const QPoint& b, const QPoint& c, const QPoint& d)
 {
     constexpr double eps = std::numeric_limits<double>::epsilon();
@@ -666,7 +667,67 @@ int exact_det_sign(const QPoint& a, const QPoint& b, const QPoint& c, const QPoi
         24 * eps * (e1n * e2n * e3n + M * (e1n * e2n + e2n * e3n + e3n * e1n)) + 1e-290;
     if (det > err) return 1;
     if (det < -err) return -1;
-    return qdet(a, b, c, d).get_sign();
+
+    struct DetMpzScratch
+    {
+        mpz_t u[3], v[3], w[3], c0, c1, c2, tot, tmp;
+        DetMpzScratch()
+        {
+            for (int k = 0; k < 3; ++k) {
+                mpz_init(u[k]);
+                mpz_init(v[k]);
+                mpz_init(w[k]);
+            }
+            mpz_init(c0);
+            mpz_init(c1);
+            mpz_init(c2);
+            mpz_init(tot);
+            mpz_init(tmp);
+        }
+        ~DetMpzScratch()
+        {
+            for (int k = 0; k < 3; ++k) {
+                mpz_clear(u[k]);
+                mpz_clear(v[k]);
+                mpz_clear(w[k]);
+            }
+            mpz_clear(c0);
+            mpz_clear(c1);
+            mpz_clear(c2);
+            mpz_clear(tot);
+            mpz_clear(tmp);
+        }
+    };
+    thread_local DetMpzScratch sc;
+
+    const auto fill_row = [&](mpz_t row[3], const QPoint& p) {
+        const bool same_den =
+            mpz_cmp(mpq_denref(p[0].value), mpq_denref(p[1].value)) == 0 &&
+            mpz_cmp(mpq_denref(p[0].value), mpq_denref(p[2].value)) == 0;
+        for (int k = 0; k < 3; ++k) {
+            mpz_mul(row[k], mpq_numref(p[k].value), mpq_denref(a[k].value));
+            mpz_submul(row[k], mpq_numref(a[k].value), mpq_denref(p[k].value));
+            if (!same_den && mpz_sgn(row[k]) != 0) {
+                mpz_mul(sc.tmp, mpq_denref(p[(k + 1) % 3].value), mpq_denref(p[(k + 2) % 3].value));
+                mpz_mul(row[k], row[k], sc.tmp);
+            }
+        }
+    };
+    fill_row(sc.u, b);
+    fill_row(sc.v, c);
+    fill_row(sc.w, d);
+
+    mpz_mul(sc.c0, sc.v[1], sc.w[2]);
+    mpz_submul(sc.c0, sc.v[2], sc.w[1]);
+    mpz_mul(sc.c1, sc.v[2], sc.w[0]);
+    mpz_submul(sc.c1, sc.v[0], sc.w[2]);
+    mpz_mul(sc.c2, sc.v[0], sc.w[1]);
+    mpz_submul(sc.c2, sc.v[1], sc.w[0]);
+
+    mpz_mul(sc.tot, sc.u[0], sc.c0);
+    mpz_addmul(sc.tot, sc.u[1], sc.c1);
+    mpz_addmul(sc.tot, sc.u[2], sc.c2);
+    return mpz_sgn(sc.tot);
 }
 
 /// The generic direction ties are broken by: a polygon lying in a cutting plane is taken to the
@@ -828,10 +889,10 @@ bool boxes_meet(
     const std::pair<Eigen::Vector3d, Eigen::Vector3d>& b)
 {
     // padded by a rounding of the coordinates: a filter only
-    const double pad = std::ldexp(
+    const double pad =
         std::max({a.first.cwiseAbs().maxCoeff(), a.second.cwiseAbs().maxCoeff(),
-                  b.first.cwiseAbs().maxCoeff(), b.second.cwiseAbs().maxCoeff()}),
-        -40);
+                  b.first.cwiseAbs().maxCoeff(), b.second.cwiseAbs().maxCoeff()}) *
+        0x1p-40;
     return !((a.second.array() < b.first.array() - pad).any() ||
              (b.second.array() < a.first.array() - pad).any());
 }
@@ -2841,6 +2902,9 @@ private:
         std::vector<char> added;
         Positions p1, p2;
         const std::vector<Tets> i_sides = sides(m_K, i, m_surf_b);
+        const std::vector<Tets> j_sides = sides(m_K, j, m_surf_b);
+        const std::vector<Tets> both_sides =
+            star_cells ? std::vector<Tets>{} : side_groups(m_K, m_surf_b);
         // Each side in a region of its own, as between simwild's tags: a side the decomposition
         // maps takes its region's steps. Else (one region all round, as in tetwild) a side that
         // needs it sends the whole collapse through it.
@@ -2849,15 +2913,31 @@ private:
             if (const auto r = region_of(M)) side_regions.insert(*r);
         }
         const bool distinct = side_regions.size() == i_sides.size();
+        std::set<Tet> covered;
         for (const Tets& M : i_sides) {
+            if (std::all_of(M.begin(), M.end(), [&](const Tet& t) {
+                    return covered.count(sorted(t)) > 0;
+                })) {
+                continue;
+            }
             const auto r = region_of(M);
             if (!r) throw Fail("collapse: a side in no region");
             const std::set<Tet> km = keys(M);
             std::vector<Tets> Ns;
-            for (const Tets& N : sides(m_K, j, m_surf_b)) {
+            for (const Tets& N : j_sides) {
                 const std::set<Tet> kn = keys(N);
                 if (std::any_of(km.begin(), km.end(), [&](const Tet& t) { return kn.count(t); })) {
                     Ns.push_back(N);
+                }
+            }
+            Tets MN = M;
+            for (const Tets& N : Ns) MN = merged(MN, N);
+            const Tets* full_group = nullptr;
+            for (const Tets& G : both_sides) {
+                const std::set<Tet> kg = keys(G);
+                if (kg.count(sorted(M[0])) && kg.size() > keys(MN).size()) {
+                    full_group = &G;
+                    break;
                 }
             }
             const char cls = side_class(M, i, j);
@@ -2876,7 +2956,8 @@ private:
                 if (cls == 'a') candidates.push_back({"small", M, true});
                 if (vanishing) candidates.push_back({"vanishing side", Ns[0], true});
             }
-            if (!Ns.empty()) candidates.push_back({"single", merged(M, Ns[0]), true});
+            if (!Ns.empty()) candidates.push_back({"single", MN, true});
+            if (full_group) candidates.push_back({"single", *full_group, true});
             // the exact atlas over M: first, or once the radial maps on the real geometry fail
             if (m_use_atlas != VolumeMapOptions::Atlas::never && (cls == 'a' || cls == 'c')) {
                 const Candidate a{"atlas", M, false};
@@ -2890,7 +2971,8 @@ private:
                 if (cls == 'a') candidates.push_back({"small", M, false});
                 if (vanishing) candidates.push_back({"vanishing side", Ns[0], false});
             } else if (!Ns.empty()) {
-                candidates.push_back({"single", merged(M, Ns[0]), false});
+                candidates.push_back({"single", MN, false});
+                if (full_group) candidates.push_back({"single", *full_group, false});
             } else if (cls == 'a' && cells_within(M, i, j)) {
                 // A side j does not reach, the surface map's cells over both stars (a vertex of
                 // a curve collapsed into one of a sheet): its cap is i's faces on other sheets.
@@ -2899,8 +2981,14 @@ private:
             }
             bool done = false;
             for (const Candidate& c : candidates) {
+                if (std::any_of(c.before.begin(), c.before.end(), [&](const Tet& t) {
+                        return covered.count(sorted(t)) > 0;
+                    })) {
+                    continue;
+                }
                 if (c.kind == "atlas") {
                     if (auto p = atlas_pair(M, i, j)) {
+                        for (const Tet& t : M) covered.insert(sorted(t));
                         m_op->pairs.push_back(std::move(p));
                         done = true;
                         break;
@@ -2928,6 +3016,7 @@ private:
                 } catch (const Fail&) {
                     continue;
                 }
+                for (const Tet& t : c.before) covered.insert(sorted(t));
                 done = true;
                 break;
             }
@@ -2947,6 +3036,31 @@ private:
                 return;
             }
             add_decomposition(*dec, *r, added, Pb, Pa, p1, p2, cell);
+        }
+        // When the surface map reparameterizes both i's and j's stars (!star_cells), any side N of
+        // j's star that shares no tet with i's star still bounds tracked faces in capB == capA that
+        // the surface map moves; map N -> N with those faces as its cap and the rest fixed so both
+        // sides of every tracked face move continuously together.
+        if (!star_cells) {
+            for (const Tets& N : j_sides) {
+                const bool any_cov = std::any_of(N.begin(), N.end(), [&](const Tet& t) {
+                    return covered.count(sorted(t)) > 0;
+                });
+                if (any_cov) {
+                    const bool all_cov = std::all_of(N.begin(), N.end(), [&](const Tet& t) {
+                        return covered.count(sorted(t)) > 0;
+                    });
+                    if (!all_cov) throw Fail("collapse: a j-side only partly covered");
+                    continue;
+                }
+                const auto Bn = boundary(N);
+                if (!Bn) throw Fail("collapse: a j-side is not a manifold");
+                const volume::Faces cb = intersect(*Bn, capB), ca = intersect(*Bn, capA);
+                if (cb.empty() && ca.empty()) continue;
+                if (cb != ca) throw Fail("collapse: a j-side without i changes its cap faces");
+                add("j-side", N, N, minus(*Bn, cb), Pb, Pa, cell);
+                for (const Tet& t : N) covered.insert(sorted(t));
+            }
         }
     }
 
@@ -4496,6 +4610,605 @@ std::vector<std::array<uint32_t, 3>> triangulate_convex(std::vector<uint32_t> v,
     return out;
 }
 
+using CertDP = std::array<double, 3>;
+constexpr double kCertU = 1.0 / 9007199254740992.0; // 2^-53
+
+std::pair<double, double> cert_orient3_val_bound(
+    const CertDP& a,
+    const CertDP& b,
+    const CertDP& c,
+    const CertDP& p,
+    const double err)
+{
+    double u[3], v[3], w[3], L = 0;
+    for (int d = 0; d < 3; ++d) {
+        u[d] = b[d] - a[d];
+        v[d] = c[d] - a[d];
+        w[d] = p[d] - a[d];
+        L = std::max({L, std::abs(u[d]), std::abs(v[d]), std::abs(w[d])});
+    }
+    if (!(L >= 1e-60 && L <= 1e95)) return {0.0, 1e300};
+    const double eb = 2.01 * err + 3 * kCertU * L;
+    const double bound = 18 * (L + eb) * (L + eb) * eb + 64 * kCertU * L * L * L;
+    const double f = u[0] * (v[1] * w[2] - v[2] * w[1]) +
+                     u[1] * (v[2] * w[0] - v[0] * w[2]) +
+                     u[2] * (v[0] * w[1] - v[1] * w[0]);
+    return {f, bound};
+}
+
+int cert_orient3_d(
+    const CertDP& a,
+    const CertDP& b,
+    const CertDP& c,
+    const CertDP& p,
+    const double err)
+{
+    const auto [f, bound] = cert_orient3_val_bound(a, b, c, p, err);
+    return f > bound ? 1 : (f < -bound ? -1 : 0);
+}
+
+std::pair<double, double> cert_orient2_val_bound(
+    const std::array<double, 2>& a,
+    const std::array<double, 2>& b,
+    const std::array<double, 2>& c,
+    const double err)
+{
+    const double u0 = b[0] - a[0], u1 = b[1] - a[1];
+    const double v0 = c[0] - a[0], v1 = c[1] - a[1];
+    const double L = std::max({std::abs(u0), std::abs(u1), std::abs(v0), std::abs(v1)});
+    if (!(L >= 1e-140 && L <= 1e140)) return {0.0, 1e300};
+    const double eb = 2.01 * err + 3 * kCertU * L;
+    const double bound = 6 * (L + eb) * eb + 8 * kCertU * L * L;
+    const double f = u0 * v1 - u1 * v0;
+    return {f, bound};
+}
+
+int cert_orient2_d(
+    const std::array<double, 2>& a,
+    const std::array<double, 2>& b,
+    const std::array<double, 2>& c,
+    const double err)
+{
+    const auto [f, bound] = cert_orient2_val_bound(a, b, c, err);
+    return f > bound ? 1 : (f < -bound ? -1 : 0);
+}
+
+bool cert_sep_edge_2d(
+    const std::array<double, 2>& u,
+    const std::array<double, 2>& v,
+    const std::array<double, 2>& w,
+    const std::array<double, 2>& p,
+    const std::array<double, 2>& q,
+    const double err)
+{
+    const auto [fw, bw] = cert_orient2_val_bound(u, v, w, err);
+    const auto [fp, bp] = cert_orient2_val_bound(u, v, p, err);
+    const auto [fq, bq] = cert_orient2_val_bound(u, v, q, err);
+    if (bw >= 1e200 || bp >= 1e200 || bq >= 1e200) return false;
+    const double tri_lo = std::min(0.0, fw - bw), tri_hi = std::max(0.0, fw + bw);
+    const double seg_lo = std::min(fp - bp, fq - bq), seg_hi = std::max(fp + bp, fq + bq);
+    return seg_lo > tri_hi || seg_hi < tri_lo;
+}
+
+std::array<double, 2> cert_proj_d(const CertDP& p, const int drop)
+{
+    if (drop == 0) return {{p[1], p[2]}};
+    if (drop == 1) return {{p[0], p[2]}};
+    return {{p[0], p[1]}};
+}
+
+int cert_best_drop_d(const CertDP& a, const CertDP& b, const CertDP& c)
+{
+    const double ux = b[0] - a[0], uy = b[1] - a[1], uz = b[2] - a[2];
+    const double vx = c[0] - a[0], vy = c[1] - a[1], vz = c[2] - a[2];
+    const double nx = std::abs(uy * vz - uz * vy);
+    const double ny = std::abs(uz * vx - ux * vz);
+    const double nz = std::abs(ux * vy - uy * vx);
+    return (nx >= ny && nx >= nz) ? 0 : (ny >= nz ? 1 : 2);
+}
+
+bool cert_disjoint_d(
+    const CertDP& pd,
+    const CertDP& qd,
+    const CertDP& ad,
+    const CertDP& bd,
+    const CertDP& cd,
+    const double err)
+{
+    for (int d = 0; d < 3; ++d) {
+        const double lo_pq = std::min(pd[d], qd[d]), hi_pq = std::max(pd[d], qd[d]);
+        const double lo_t = std::min({ad[d], bd[d], cd[d]}), hi_t = std::max({ad[d], bd[d], cd[d]});
+        const double scale = std::max({std::abs(lo_pq), std::abs(hi_pq), std::abs(lo_t), std::abs(hi_t)});
+        const double tol = 2.01 * err + 4 * kCertU * scale;
+        if (lo_pq - hi_t > tol || lo_t - hi_pq > tol) return true;
+    }
+    {
+        auto [fp, bp] = cert_orient3_val_bound(ad, bd, cd, pd, err);
+        auto [fq, bq] = cert_orient3_val_bound(ad, bd, cd, qd, err);
+        if ((fp > bp && fq > bq) || (fp < -bp && fq < -bq)) return true;
+        if (bp < 1e200 && bq < 1e200) {
+            const double sgn_d = fp < fq ? -1.0 : 1.0;
+            const double df = sgn_d * (fp - fq);
+            const double db = 1.02 * (bp + bq) + 4 * kCertU * (std::abs(fp) + std::abs(fq));
+            if (df > db) {
+                const double d_lo = df - db, d_hi = df + db;
+                const double n_lo = sgn_d * fp - 1.02 * bp, n_hi = sgn_d * fp + 1.02 * bp;
+                if (n_hi < 0.0 || n_lo > d_hi) return true;
+                double t_lo = (n_lo >= 0.0 ? n_lo / d_hi : n_lo / d_lo);
+                double t_hi = (n_hi >= 0.0 ? n_hi / d_lo : n_hi / d_hi);
+                const double pad_t = 4 * kCertU * (1.0 + std::max(std::abs(t_lo), std::abs(t_hi)));
+                t_lo = std::max(0.0, t_lo - pad_t);
+                t_hi = std::min(1.0, t_hi + pad_t);
+                if (t_lo > t_hi) return true;
+                const double tm = 0.5 * (t_lo + t_hi);
+                CertDP md;
+                double span = 0, mag = 0;
+                for (int d = 0; d < 3; ++d) {
+                    md[d] = pd[d] + tm * (qd[d] - pd[d]);
+                    span = std::max(span, std::abs(qd[d] - pd[d]));
+                    mag = std::max({mag, std::abs(pd[d]), std::abs(qd[d])});
+                }
+                const double err_m =
+                    std::max(err, 1.02 * err + 0.52 * (t_hi - t_lo) * span + 8 * kCertU * mag);
+                for (int d = 0; d < 3; ++d) {
+                    const double lo_t = std::min({ad[d], bd[d], cd[d]});
+                    const double hi_t = std::max({ad[d], bd[d], cd[d]});
+                    const double tol_m =
+                        err_m + 1.02 * err +
+                        4 * kCertU * std::max({std::abs(md[d]), std::abs(lo_t), std::abs(hi_t)});
+                    if (md[d] - hi_t > tol_m || lo_t - md[d] > tol_m) return true;
+                }
+                const int drop = cert_best_drop_d(ad, bd, cd);
+                const auto Ad = cert_proj_d(ad, drop), Bd = cert_proj_d(bd, drop), Cd = cert_proj_d(cd, drop);
+                const auto Md = cert_proj_d(md, drop);
+                const double em2 = std::max(err, err_m);
+                if (cert_sep_edge_2d(Ad, Bd, Cd, Md, Md, em2) ||
+                    cert_sep_edge_2d(Bd, Cd, Ad, Md, Md, em2) ||
+                    cert_sep_edge_2d(Cd, Ad, Bd, Md, Md, em2)) {
+                    return true;
+                }
+            }
+        }
+    }
+    {
+        const int d0 = cert_best_drop_d(ad, bd, cd);
+        for (int step = 0; step < 3; ++step) {
+            const int drop = (d0 + step) % 3;
+            const auto Ad = cert_proj_d(ad, drop), Bd = cert_proj_d(bd, drop), Cd = cert_proj_d(cd, drop);
+            const auto Pd = cert_proj_d(pd, drop), Qd = cert_proj_d(qd, drop);
+            if (cert_sep_edge_2d(Ad, Bd, Cd, Pd, Qd, err) ||
+                cert_sep_edge_2d(Bd, Cd, Ad, Pd, Qd, err) ||
+                cert_sep_edge_2d(Cd, Ad, Bd, Pd, Qd, err)) {
+                return true;
+            }
+            const int sa = cert_orient2_d(Pd, Qd, Ad, err);
+            if (sa != 0 && sa == cert_orient2_d(Pd, Qd, Bd, err) && sa == cert_orient2_d(Pd, Qd, Cd, err)) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+bool cert_scale_rel_vecs(CertDP* out_v, const QPoint* rel, const int n, double& err_out)
+{
+    double max_r = 0.0;
+    for (int i = 0; i < n; ++i) {
+        for (int d = 0; d < 3; ++d) {
+            const double r = rel[i][d].to_double();
+            out_v[i][d] = r;
+            max_r = std::max(max_r, std::abs(r));
+        }
+    }
+    if (!(max_r >= 1e-290 && max_r <= 1e290)) return false;
+    int exp = 0;
+    std::frexp(max_r, &exp);
+    for (int i = 0; i < n; ++i) {
+        for (int d = 0; d < 3; ++d) out_v[i][d] = std::ldexp(out_v[i][d], -exp);
+    }
+    err_out = 2 * kCertU + std::max(4e-308, std::ldexp(4e-308, -exp));
+    return true;
+}
+
+bool cert_scale_dd_vecs(
+    CertDP* out_v,
+    const std::vector<CertDP>& D1,
+    const std::vector<CertDP>& D2,
+    const std::vector<double>& E2,
+    const uint32_t ref,
+    const uint32_t* ids,
+    const int n,
+    double& err_out)
+{
+    if (D2.empty()) return false;
+    double max_r = 0.0, raw_err = 0.0;
+    const CertDP& d_ref = D1[ref];
+    const CertDP& d2_ref = D2[ref];
+    const double e2_ref = E2[ref];
+    for (int i = 0; i < n; ++i) {
+        const uint32_t w = ids[i];
+        const CertDP& d_w = D1[w];
+        const CertDP& d2_w = D2[w];
+        const double e2_sum = 1.02 * (E2[w] + e2_ref);
+        for (int d = 0; d < 3; ++d) {
+            const double a = d_w[d], b = -d_ref[d];
+            const double s = a + b;
+            const double z = s - a;
+            const double eg = (a - (s - z)) + (b - z);
+            const double l = d2_w[d] - d2_ref[d];
+            const double dr = s + (eg + l);
+            out_v[i][d] = dr;
+            max_r = std::max(max_r, std::abs(dr));
+            raw_err = std::max(
+                raw_err,
+                1.02 * kCertU * std::abs(dr) +
+                    2.02 * kCertU * (std::abs(eg) + std::abs(d2_w[d]) + std::abs(d2_ref[d])) +
+                    e2_sum);
+        }
+    }
+    if (!(max_r >= 1e-290 && max_r <= 1e290) || !(raw_err < 1e-3 * max_r)) return false;
+    int exp = 0;
+    std::frexp(max_r, &exp);
+    for (int i = 0; i < n; ++i) {
+        for (int d = 0; d < 3; ++d) out_v[i][d] = std::ldexp(out_v[i][d], -exp);
+    }
+    err_out = 1.02 * std::ldexp(raw_err, -exp) + 4e-308;
+    return true;
+}
+
+bool cert_inside_segment(const QPoint& a, const QPoint& b, const QPoint& w)
+{
+    QPoint ab, aw;
+    for (int d = 0; d < 3; ++d) {
+        ab[d] = b[d] - a[d];
+        aw[d] = w[d] - a[d];
+    }
+    if ((ab[1] * aw[2] - ab[2] * aw[1]).get_sign() != 0 ||
+        (ab[2] * aw[0] - ab[0] * aw[2]).get_sign() != 0 ||
+        (ab[0] * aw[1] - ab[1] * aw[0]).get_sign() != 0) {
+        return false;
+    }
+    const Rat dt = ab[0] * aw[0] + ab[1] * aw[1] + ab[2] * aw[2];
+    const Rat nn = ab[0] * ab[0] + ab[1] * ab[1] + ab[2] * ab[2];
+    return dt.get_sign() > 0 && dt < nn;
+}
+
+template <typename XAt, typename DAt>
+bool cert_triangles_meet(
+    const std::array<uint32_t, 3>& s,
+    const std::array<uint32_t, 3>& t,
+    XAt&& x_at,
+    DAt&& d_at,
+    const double err,
+    const std::vector<CertDP>* d1_opt = nullptr,
+    const std::vector<CertDP>* d2_opt = nullptr,
+    const std::vector<double>* e2_opt = nullptr)
+{
+    std::array<uint32_t, 3> shared_v = {{0, 0, 0}};
+    size_t n_shared = 0;
+    for (const uint32_t a : s) {
+        for (const uint32_t b : t) {
+            if (a == b) shared_v[n_shared++] = a;
+        }
+    }
+    if (n_shared >= 3) return false;
+    const auto allowed = [&](const QPoint& x) {
+        if (n_shared == 0) return false;
+        if (n_shared == 1) return QPointEq()(x, x_at(shared_v[0]));
+        const QPoint& pa = x_at(shared_v[0]);
+        const QPoint& pb = x_at(shared_v[1]);
+        return QPointEq()(x, pa) || QPointEq()(x, pb) || cert_inside_segment(pa, pb, x);
+    };
+    const auto in_tri_v = [](const std::array<uint32_t, 3>& tri, const uint32_t v) -> int {
+        for (int i = 0; i < 3; ++i) {
+            if (tri[i] == v) return i;
+        }
+        return -1;
+    };
+    const auto qsub = [](const QPoint& a, const QPoint& b) {
+        return QPoint{{a[0] - b[0], a[1] - b[1], a[2] - b[2]}};
+    };
+    const auto qproj = [](const QPoint& p, const int drop) -> std::array<Rat, 2> {
+        if (drop == 0) return {{p[1], p[2]}};
+        if (drop == 1) return {{p[0], p[2]}};
+        return {{p[0], p[1]}};
+    };
+    const auto seg_tri = [&](const uint32_t ip,
+                             const uint32_t iq,
+                             const uint32_t ia,
+                             const uint32_t ib,
+                             const uint32_t ic) -> bool {
+        const CertDP pd = d_at(ip), qd = d_at(iq);
+        const CertDP ad = d_at(ia), bd = d_at(ib), cd = d_at(ic);
+        if (cert_disjoint_d(pd, qd, ad, bd, cd, err)) return false;
+        if (d1_opt && d2_opt && e2_opt) {
+            const uint32_t ids[4] = {ib, ic, ip, iq};
+            CertDP sr_dd[4];
+            double err_dd = 0.0;
+            if (cert_scale_dd_vecs(sr_dd, *d1_opt, *d2_opt, *e2_opt, ia, ids, 4, err_dd)) {
+                const CertDP zero = {{0.0, 0.0, 0.0}};
+                if (cert_disjoint_d(sr_dd[2], sr_dd[3], zero, sr_dd[0], sr_dd[1], err_dd)) {
+                    return false;
+                }
+            }
+        }
+        const QPoint& p = x_at(ip);
+        const QPoint& q = x_at(iq);
+        const QPoint& a = x_at(ia);
+        const QPoint& b = x_at(ib);
+        const QPoint& c = x_at(ic);
+        const QPoint ba = qsub(b, a), ca = qsub(c, a), pa = qsub(p, a), qa = qsub(q, a);
+        {
+            const QPoint rel[4] = {ba, ca, pa, qa};
+            CertDP sr[4];
+            double err_sr = 0.0;
+            if (cert_scale_rel_vecs(sr, rel, 4, err_sr)) {
+                const CertDP zero = {{0.0, 0.0, 0.0}};
+                if (cert_disjoint_d(sr[2], sr[3], zero, sr[0], sr[1], err_sr)) return false;
+            }
+        }
+        const QPoint nrm = {{
+            ba[1] * ca[2] - ba[2] * ca[1],
+            ba[2] * ca[0] - ba[0] * ca[2],
+            ba[0] * ca[1] - ba[1] * ca[0]}};
+        const Rat dp = nrm[0] * pa[0] + nrm[1] * pa[1] + nrm[2] * pa[2];
+        const Rat dq = nrm[0] * qa[0] + nrm[1] * qa[1] + nrm[2] * qa[2];
+        const int sp = dp.get_sign(), sq = dq.get_sign();
+        if (sp * sq > 0) return false;
+        const Rat m0 = abs(nrm[0]), m1 = abs(nrm[1]), m2 = abs(nrm[2]);
+        const int drop = (m0 >= m1 && m0 >= m2) ? 0 : (m1 >= m2 ? 1 : 2);
+        const auto A = qproj(a, drop), B = qproj(b, drop), C = qproj(c, drop);
+        const int o = ((B[0] - A[0]) * (C[1] - A[1]) - (B[1] - A[1]) * (C[0] - A[0])).get_sign();
+        if (o == 0) return false;
+        if (sp != 0 || sq != 0) {
+            const Rat denom = dp - dq;
+            const int sdo = denom.get_sign() * o;
+            const auto P = qproj(p, drop), R = qproj(q, drop);
+            const auto edge_ok = [&](const std::array<Rat, 2>& u, const std::array<Rat, 2>& w) {
+                const Rat op = (w[0] - u[0]) * (P[1] - u[1]) - (w[1] - u[1]) * (P[0] - u[0]);
+                const Rat oq = (w[0] - u[0]) * (R[1] - u[1]) - (w[1] - u[1]) * (R[0] - u[0]);
+                return ((-dq) * op + dp * oq).get_sign() * sdo >= 0;
+            };
+            if (!edge_ok(A, B) || !edge_ok(B, C) || !edge_ok(C, A)) return false;
+            const Rat tau = dp / denom;
+            QPoint x;
+            for (int d = 0; d < 3; ++d) x[d] = p[d] + tau * (q[d] - p[d]);
+            return !allowed(x);
+        }
+        const auto P = qproj(p, drop), R = qproj(q, drop);
+        Rat t0(0.), t1(1.);
+        const std::array<std::array<Rat, 2>, 3> V = {{A, B, C}};
+        const Rat qo = o > 0 ? Rat(1.) : Rat(-1.);
+        for (int ei = 0; ei < 3; ++ei) {
+            const auto& u = V[ei];
+            const auto& w = V[(ei + 1) % 3];
+            const auto fn = [&](const std::array<Rat, 2>& x) -> Rat {
+                return qo * ((w[0] - u[0]) * (x[1] - u[1]) - (w[1] - u[1]) * (x[0] - u[0]));
+            };
+            const Rat f0 = fn(P), f1 = fn(R);
+            if (f0.get_sign() < 0 && f1.get_sign() < 0) return false;
+            if (f0.get_sign() >= 0 && f1.get_sign() >= 0) continue;
+            const Rat tau = f0 / (f0 - f1);
+            if (f0.get_sign() < 0) {
+                if (tau > t0) t0 = tau;
+            } else {
+                if (tau < t1) t1 = tau;
+            }
+        }
+        if (t0 > t1) return false;
+        const Rat half(0.5);
+        for (const Rat& tau : {t0, t1, (t0 + t1) * half}) {
+            QPoint x;
+            for (int d = 0; d < 3; ++d) x[d] = p[d] + tau * (q[d] - p[d]);
+            if (!allowed(x)) return true;
+        }
+        return false;
+    };
+    const auto test_dir = [&](const std::array<uint32_t, 3>& e_of,
+                              const std::array<uint32_t, 3>& tri) -> bool {
+        for (int k = 0; k < 3; ++k) {
+            const uint32_t ip = e_of[k], iq = e_of[(k + 1) % 3];
+            const int tp = in_tri_v(tri, ip), tq = in_tri_v(tri, iq);
+            if (tp >= 0 && tq >= 0) continue;
+            if (tp >= 0 || tq >= 0) {
+                const int idx = tp >= 0 ? tp : tq;
+                const uint32_t other = tp >= 0 ? iq : ip;
+                const uint32_t va = tri[idx], vb = tri[(idx + 1) % 3], vc = tri[(idx + 2) % 3];
+                const auto wedge_reject = [](const CertDP& da,
+                                             const CertDP& db,
+                                             const CertDP& dc,
+                                             const CertDP& dq,
+                                             const double eb) {
+                    if (cert_orient3_d(da, db, dc, dq, eb) != 0) return true;
+                    const int drop = cert_best_drop_d(da, db, dc);
+                    const auto Ad = cert_proj_d(da, drop), Bd = cert_proj_d(db, drop),
+                               Cd = cert_proj_d(dc, drop);
+                    const auto Qd = cert_proj_d(dq, drop);
+                    const int od = cert_orient2_d(Ad, Bd, Cd, eb);
+                    return od != 0 &&
+                           (cert_orient2_d(Ad, Bd, Qd, eb) == -od ||
+                            cert_orient2_d(Cd, Ad, Qd, eb) == -od);
+                };
+                if (wedge_reject(d_at(va), d_at(vb), d_at(vc), d_at(other), err)) continue;
+                if (d1_opt && d2_opt && e2_opt) {
+                    const uint32_t ids[3] = {vb, vc, other};
+                    CertDP sr_dd[3];
+                    double err_dd = 0.0;
+                    if (cert_scale_dd_vecs(sr_dd, *d1_opt, *d2_opt, *e2_opt, va, ids, 3, err_dd)) {
+                        const CertDP zero = {{0.0, 0.0, 0.0}};
+                        if (wedge_reject(zero, sr_dd[0], sr_dd[1], sr_dd[2], err_dd)) continue;
+                    }
+                }
+                const QPoint rel[3] = {
+                    qsub(x_at(vb), x_at(va)),
+                    qsub(x_at(vc), x_at(va)),
+                    qsub(x_at(other), x_at(va))};
+                CertDP sr[3];
+                double err_sr = 0.0;
+                if (cert_scale_rel_vecs(sr, rel, 3, err_sr)) {
+                    const CertDP zero = {{0.0, 0.0, 0.0}};
+                    if (wedge_reject(zero, sr[0], sr[1], sr[2], err_sr)) continue;
+                }
+            }
+            if (seg_tri(ip, iq, tri[0], tri[1], tri[2])) return true;
+        }
+        return false;
+    };
+    return test_dir(s, t) || test_dir(t, s);
+}
+
+struct CertBvh
+{
+    struct Node
+    {
+        CertDP lo, hi;
+        uint32_t begin = 0, end = 0;
+        int left = -1, right = -1;
+    };
+    std::vector<uint32_t> ids;
+    std::vector<Node> nodes;
+    int root = -1;
+
+    static bool overlap(const CertDP& al, const CertDP& ah, const CertDP& bl, const CertDP& bh)
+    {
+        return ah[0] >= bl[0] && bh[0] >= al[0] && ah[1] >= bl[1] && bh[1] >= al[1] &&
+               ah[2] >= bl[2] && bh[2] >= al[2];
+    }
+
+    void build(const std::vector<std::pair<CertDP, CertDP>>& B)
+    {
+        ids.clear();
+        nodes.clear();
+        root = -1;
+        if (B.empty()) return;
+        ids.resize(B.size());
+        std::vector<CertDP> cent(B.size());
+        for (uint32_t i = 0; i < uint32_t(B.size()); ++i) {
+            ids[i] = i;
+            for (int d = 0; d < 3; ++d) cent[i][d] = 0.5 * (B[i].first[d] + B[i].second[d]);
+        }
+        nodes.reserve(2 * (B.size() / 16 + 4));
+        const auto rec = [&](auto&& self, const uint32_t b, const uint32_t e) -> int {
+            const int idx = int(nodes.size());
+            nodes.push_back(Node{});
+            CertDP lo = B[ids[b]].first, hi = B[ids[b]].second;
+            CertDP clo = cent[ids[b]], chi = clo;
+            for (uint32_t k = b + 1; k < e; ++k) {
+                const uint32_t id = ids[k];
+                for (int d = 0; d < 3; ++d) {
+                    lo[d] = std::min(lo[d], B[id].first[d]);
+                    hi[d] = std::max(hi[d], B[id].second[d]);
+                    clo[d] = std::min(clo[d], cent[id][d]);
+                    chi[d] = std::max(chi[d], cent[id][d]);
+                }
+            }
+            nodes[idx].lo = lo;
+            nodes[idx].hi = hi;
+            nodes[idx].begin = b;
+            nodes[idx].end = e;
+            if (e - b <= 16) return idx;
+            int axis = 0;
+            for (int d = 1; d < 3; ++d) {
+                if (chi[d] - clo[d] > chi[axis] - clo[axis]) axis = d;
+            }
+            const uint32_t mid = b + (e - b) / 2;
+            if (chi[axis] > clo[axis]) {
+                std::nth_element(
+                    ids.begin() + b,
+                    ids.begin() + mid,
+                    ids.begin() + e,
+                    [&](const uint32_t x, const uint32_t y) {
+                        return cent[x][axis] < cent[y][axis];
+                    });
+            }
+            const int L = self(self, b, mid);
+            const int R = self(self, mid, e);
+            nodes[idx].left = L;
+            nodes[idx].right = R;
+            return idx;
+        };
+        root = rec(rec, 0, uint32_t(B.size()));
+    }
+
+    template <typename Visit>
+    void self_pairs(const std::vector<std::pair<CertDP, CertDP>>& B, Visit&& visit) const
+    {
+        if (root < 0 || B.size() < 2) return;
+        const auto cross_walk = [&](auto&& self, const int u, const int v) -> void {
+            const Node& nu = nodes[u];
+            const Node& nv = nodes[v];
+            if (!overlap(nu.lo, nu.hi, nv.lo, nv.hi)) return;
+            if (nu.left < 0 && nv.left < 0) {
+                for (uint32_t x = nu.begin; x < nu.end; ++x) {
+                    const uint32_t ix = ids[x];
+                    const auto& bx = B[ix];
+                    for (uint32_t y = nv.begin; y < nv.end; ++y) {
+                        const uint32_t iy = ids[y];
+                        const auto& by = B[iy];
+                        if (overlap(bx.first, bx.second, by.first, by.second)) {
+                            visit(std::min(ix, iy), std::max(ix, iy));
+                        }
+                    }
+                }
+                return;
+            }
+            if (nu.left >= 0 && (nv.left < 0 || (nu.end - nu.begin) >= (nv.end - nv.begin))) {
+                self(self, nu.left, v);
+                self(self, nu.right, v);
+            } else {
+                self(self, u, nv.left);
+                self(self, u, nv.right);
+            }
+        };
+        const auto self_walk = [&](auto&& self, const int u) -> void {
+            const Node& nu = nodes[u];
+            if (nu.left < 0) {
+                for (uint32_t x = nu.begin; x < nu.end; ++x) {
+                    const uint32_t ix = ids[x];
+                    const auto& bx = B[ix];
+                    for (uint32_t y = x + 1; y < nu.end; ++y) {
+                        const uint32_t iy = ids[y];
+                        const auto& by = B[iy];
+                        if (overlap(bx.first, bx.second, by.first, by.second)) {
+                            visit(std::min(ix, iy), std::max(ix, iy));
+                        }
+                    }
+                }
+                return;
+            }
+            self(self, nu.left);
+            self(self, nu.right);
+            cross_walk(cross_walk, nu.left, nu.right);
+        };
+        self_walk(self_walk, root);
+    }
+
+    template <typename Visit>
+    void query(
+        const std::vector<std::pair<CertDP, CertDP>>& B,
+        const CertDP& ql,
+        const CertDP& qh,
+        Visit&& visit) const
+    {
+        if (root < 0) return;
+        const auto walk = [&](auto&& self, const int u) -> bool {
+            const Node& nu = nodes[u];
+            if (!overlap(nu.lo, nu.hi, ql, qh)) return true;
+            if (nu.left < 0) {
+                for (uint32_t x = nu.begin; x < nu.end; ++x) {
+                    const uint32_t ix = ids[x];
+                    if (overlap(B[ix].first, B[ix].second, ql, qh)) {
+                        if (!visit(ix)) return false;
+                    }
+                }
+                return true;
+            }
+            return self(self, nu.left) && self(self, nu.right);
+        };
+        walk(walk, root);
+    }
+};
+
 } // namespace
 
 VolumeSurfaceMesh VolumeMap::surfaces_to_output(const VolumeSurfaceMesh& s, VolumeSurfaceStats* stats) const
@@ -4533,6 +5246,32 @@ VolumeMap::map_surfaces(const VolumeSurfaceMesh& in, const bool forward, VolumeS
             in_rep[i] = it->second;
         }
     }
+    std::vector<uint32_t> pos_ver(pos.size(), 1);
+    struct NonCopEntry
+    {
+        std::array<uint32_t, 4> idx = {{0, 0, 0, 0}};
+        std::array<uint32_t, 4> ver = {{0, 0, 0, 0}};
+    };
+    constexpr size_t kNonCopMask = (size_t(1) << 18) - 1;
+    std::vector<NonCopEntry> non_cop_cache(kNonCopMask + 1);
+    const auto is_non_coplanar_4 = [&](const uint32_t a0,
+                                       const uint32_t a1,
+                                       const uint32_t a2,
+                                       const uint32_t x) {
+        const size_t h = (size_t(a0) * 2654435761ULL ^ size_t(a1) * 2246822519ULL ^
+                          size_t(a2) * 3266489917ULL ^ size_t(x) * 668265263ULL) &
+                         kNonCopMask;
+        NonCopEntry& ce = non_cop_cache[h];
+        const std::array<uint32_t, 4> qi = {{a0, a1, a2, x}};
+        const std::array<uint32_t, 4> qv = {{pos_ver[a0], pos_ver[a1], pos_ver[a2], pos_ver[x]}};
+        if (ce.idx == qi && ce.ver == qv) return true;
+        if (exact_det_sign(pos[a0], pos[a1], pos[a2], pos[x]) != 0) {
+            ce.idx = qi;
+            ce.ver = qv;
+            return true;
+        }
+        return false;
+    };
     struct Poly
     {
         std::vector<uint32_t> v;
@@ -4630,7 +5369,7 @@ VolumeMap::map_surfaces(const VolumeSurfaceMesh& in, const bool forward, VolumeS
         // grid lookups padded past boxes_meet's own pad, so a point a rounding off a cell's side
         // still finds the polygons registered in the cell next to it
         const auto grid_pad = [](const Eigen::Vector3d& x) {
-            return Eigen::Vector3d::Constant(std::ldexp(std::max(1.0, x.cwiseAbs().maxCoeff()), -38));
+            return Eigen::Vector3d::Constant(std::max(1.0, x.cwiseAbs().maxCoeff()) * 0x1p-38);
         };
         std::vector<uint32_t> cand;
         {
@@ -5187,6 +5926,7 @@ VolumeMap::map_surfaces(const VolumeSurfaceMesh& in, const bool forward, VolumeS
             }
 
             const double cones_span = (cones_hi - cones_lo).maxCoeff();
+            std::unordered_map<uint64_t, QBary> cone_bary;
             for (const uint32_t pid : cand) {
                 const Poly& P = polys[pid];
                 if (!boxes_meet({P.lo, P.hi}, {cones_lo, cones_hi})) continue;
@@ -5213,9 +5953,15 @@ VolumeMap::map_surfaces(const VolumeSurfaceMesh& in, const bool forward, VolumeS
                         {&ct.img[0], &ct.img[1], &ct.img[2], &ct.img[3]}};
                     std::vector<uint32_t> ids;
                     ids.reserve(inside.size());
+                    bool all_stayed = true;
                     for (const auto& v : inside) {
-                        const QBary b = q_barycentric(ct.frame, v.x);
-                        ExactPoint Y = q_combine(b, ip);
+                        const uint64_t bkey = (uint64_t(v.id) << 20) ^ uint64_t(ci);
+                        auto bit = cone_bary.find(bkey);
+                        if (bit == cone_bary.end()) {
+                            bit = cone_bary.emplace(bkey, q_barycentric(ct.frame, v.x)).first;
+                        }
+                        ExactPoint Y = q_combine(bit->second, ip);
+                        if (all_stayed && !QPointEq()(Y, v.x)) all_stayed = false;
                         const auto it = fpos.find(v.id);
                         if (it == fpos.end()) {
                             fpos.emplace(v.id, std::move(Y));
@@ -5224,8 +5970,10 @@ VolumeMap::map_surfaces(const VolumeSurfaceMesh& in, const bool forward, VolumeS
                         }
                         ids.push_back(v.id);
                     }
+                    const uint64_t piece_tag =
+                        all_stayed ? P.affine_tag : get_cone_tag(P.affine_tag, ci);
                     direct_pieces.push_back(
-                        DirectPiece{std::move(ids), P.sheet, ct.reg, get_cone_tag(P.affine_tag, ci)});
+                        DirectPiece{std::move(ids), P.sheet, ct.reg, piece_tag});
                 }
                 if (hit_cones.empty()) continue;
 
@@ -5332,7 +6080,9 @@ VolumeMap::map_surfaces(const VolumeSurfaceMesh& in, const bool forward, VolumeS
             if (rests.empty()) continue;
             st.pieces_mapped += direct_pieces.size();
             ++st.ops_touched;
-        } else {
+        }
+        std::unordered_map<uint32_t, ExactPoint> pre_pos;
+        if (!direct_radial) {
             // Where the operation moves nothing: radial pairs on the history's own positions with
             // one centre are the identity on the cones over the faces they keep, at the same place
             // before and after. Then a polygon that meets none of the moving pieces -- the cones
@@ -5799,6 +6549,9 @@ VolumeMap::map_surfaces(const VolumeSurfaceMesh& in, const bool forward, VolumeS
                 rests.push_back(Rest{pid, std::move(rem)});
             }
             if (rests.empty()) continue;
+            for (const auto& pc : pieces) {
+                for (const auto& v : pc.v) pre_pos.try_emplace(v.id, v.x);
+            }
             // through the pairs, as OpMap::apply_with takes a point
             try {
                 if (!forward) {
@@ -5925,10 +6678,42 @@ VolumeMap::map_surfaces(const VolumeSurfaceMesh& in, const bool forward, VolumeS
                 // and where a moved vertex was: the polygons it is a corner of hold that
                 if (id < pos_d.size()) file(pos_d[id]);
             }
-            for (const auto& [kc, ds] : by_cell) {
+            for (auto& [kc, ds] : by_cell) {
+                Eigen::Vector3d dlo = ds[0], dhi = ds[0];
+                for (const auto& d : ds) {
+                    dlo = dlo.cwiseMin(d);
+                    dhi = dhi.cwiseMax(d);
+                }
+                if (ds.size() > 16) {
+                    std::sort(
+                        ds.begin(),
+                        ds.end(),
+                        [](const Eigen::Vector3d& x, const Eigen::Vector3d& y) {
+                            return x[0] < y[0];
+                        });
+                }
                 visit(kc, kc, around, [&](const Poly& P) {
-                    for (const auto& d : ds) {
-                        if (boxes_meet({P.lo, P.hi}, {d, d})) return true;
+                    if (!boxes_meet({P.lo, P.hi}, {dlo, dhi})) return false;
+                    if (ds.size() <= 16) {
+                        for (const auto& d : ds) {
+                            if (boxes_meet({P.lo, P.hi}, {d, d})) return true;
+                        }
+                        return false;
+                    }
+                    const double pad =
+                        std::max(
+                            {P.lo.cwiseAbs().maxCoeff(),
+                             P.hi.cwiseAbs().maxCoeff(),
+                             dlo.cwiseAbs().maxCoeff(),
+                             dhi.cwiseAbs().maxCoeff()}) *
+                        0x1p-40;
+                    auto it = std::lower_bound(
+                        ds.begin(),
+                        ds.end(),
+                        P.lo[0] - pad,
+                        [](const Eigen::Vector3d& x, const double v) { return x[0] < v; });
+                    for (; it != ds.end() && (*it)[0] <= P.hi[0] + pad; ++it) {
+                        if (boxes_meet({P.lo, P.hi}, {*it, *it})) return true;
                     }
                     return false;
                 });
@@ -5955,9 +6740,11 @@ VolumeMap::map_surfaces(const VolumeSurfaceMesh& in, const bool forward, VolumeS
         if (pos.size() < ctx.next_id) {
             pos.resize(ctx.next_id, ExactPoint{});
             pos_d.resize(ctx.next_id, Eigen::Vector3d::Zero());
+            pos_ver.resize(ctx.next_id, 1);
         }
         for (const auto& [id, x] : fpos) {
             const uint32_t rid = rep.at(id);
+            if (!QPointEq()(pos[rid], x)) ++pos_ver[rid];
             pos[rid] = x;
             pos_d[rid] = to_d(x);
         }
@@ -5987,8 +6774,21 @@ VolumeMap::map_surfaces(const VolumeSurfaceMesh& in, const bool forward, VolumeS
         for (const auto& pc : pieces) {
             std::vector<uint32_t> ids;
             ids.reserve(pc.v.size());
-            for (const auto& v : pc.v) ids.push_back(v.id);
-            add(ids, polys[pc.poly].sheet, region_after.at(sorted(pc.t)), next_affine_tag++);
+            bool all_stayed = !pc.v.empty();
+            for (const auto& v : pc.v) {
+                ids.push_back(v.id);
+                if (all_stayed) {
+                    const auto pit = pre_pos.find(v.id);
+                    const auto fit = fpos.find(v.id);
+                    if (pit == pre_pos.end() || fit == fpos.end() ||
+                        !QPointEq()(pit->second, fit->second)) {
+                        all_stayed = false;
+                    }
+                }
+            }
+            const uint64_t ptag =
+                all_stayed ? polys[pc.poly].affine_tag : next_affine_tag++;
+            add(ids, polys[pc.poly].sheet, region_after.at(sorted(pc.t)), ptag);
         }
         for (const auto& r : rests) {
             for (const auto& part : r.parts) {
@@ -6468,7 +7268,7 @@ VolumeMap::map_surfaces(const VolumeSurfaceMesh& in, const bool forward, VolumeS
         // keeps every incident triangle's normal oriented with its exact unrounded normal
         // (escalating precision or keeping exact coordinates on ultra-thin slivers).
         {
-            constexpr size_t kLimbs = 32;
+            constexpr size_t kLimbs = 20;
             const auto limbs = [](const ExactPoint& x) {
                 size_t n = 0;
                 for (const auto& c : x) {
@@ -6482,8 +7282,6 @@ VolumeMap::map_surfaces(const VolumeSurfaceMesh& in, const bool forward, VolumeS
                 if (limbs(pos[id]) > kLimbs) cand_round.insert(id);
             }
             if (!cand_round.empty()) {
-                split_poly_set(cand_round);
-
                 using Nz = std::vector<std::pair<Vid, Rat>>;
                 const auto nonzero = [](const Tet& t, const QBary& b) {
                     Nz nz;
@@ -6517,57 +7315,6 @@ VolumeMap::map_surfaces(const VolumeSurfaceMesh& in, const bool forward, VolumeS
                     }
                 }
 
-                const auto cross3 = [](const ExactPoint& a, const ExactPoint& b, const ExactPoint& c) {
-                    Rat ab[3], ac[3];
-                    for (int d = 0; d < 3; ++d) {
-                        ab[d] = b[d] - a[d];
-                        ac[d] = c[d] - a[d];
-                    }
-                    return ExactPoint{{
-                        ab[1] * ac[2] - ab[2] * ac[1],
-                        ab[2] * ac[0] - ab[0] * ac[2],
-                        ab[0] * ac[1] - ab[1] * ac[0]}};
-                };
-
-                constexpr double eps_r = std::numeric_limits<double>::epsilon();
-                struct IncTri
-                {
-                    std::array<uint32_t, 3> v;
-                    mutable std::optional<ExactPoint> n0;
-                    Eigen::Vector3d dn0;
-                    double dn0_norm = 0;
-                    double cerr0 = 0;
-                };
-                std::vector<IncTri> inc_tris;
-                std::unordered_map<uint32_t, std::vector<size_t>> inc_of;
-                std::unordered_map<QPoint, uint32_t, QPointHash, QPointEq> occupied;
-                const auto reg_tri = [&](const std::vector<uint32_t>& v) {
-                    for (const uint32_t x : v) occupied.emplace(pos[x], x);
-                    if (v.size() != 3) return;
-                    bool any = false;
-                    for (const uint32_t x : v) {
-                        if (cand_round.count(x)) any = true;
-                    }
-                    if (!any) return;
-                    const size_t ti = inc_tris.size();
-                    const Eigen::Vector3d& d0 = pos_d[v[0]];
-                    const Eigen::Vector3d& d1 = pos_d[v[1]];
-                    const Eigen::Vector3d& d2 = pos_d[v[2]];
-                    const Eigen::Vector3d e01 = d1 - d0, e02 = d2 - d0;
-                    const Eigen::Vector3d dn0 = e01.cross(e02);
-                    const double e01n = e01.norm(), e02n = e02.norm();
-                    const double M0 = std::max(
-                        {d0.cwiseAbs().maxCoeff(), d1.cwiseAbs().maxCoeff(), d2.cwiseAbs().maxCoeff()});
-                    const double cerr0 =
-                        64.0 * eps_r * (e01n * e02n + M0 * (e01n + e02n)) + 1e-290;
-                    inc_tris.push_back(IncTri{{{v[0], v[1], v[2]}}, std::nullopt, dn0, dn0.norm(), cerr0});
-                    for (const uint32_t x : v) {
-                        if (cand_round.count(x)) inc_of[x].push_back(ti);
-                    }
-                };
-                for (const auto& mp : made) reg_tri(mp.v);
-                for (const uint32_t pid : around) reg_tri(polys[pid].v);
-
                 const auto make_rounded = [&](const uint32_t id, const size_t terms) {
                     const auto w = where_r.find(id);
                     if (w == where_r.end()) return round_terms(pos[id], terms);
@@ -6591,82 +7338,226 @@ VolumeMap::map_surfaces(const VolumeSurfaceMesh& in, const bool forward, VolumeS
                     return y;
                 };
 
-                const Rat k64_r(64.);
-                for (const uint32_t id : cand_round) {
-                    const size_t cur_limbs = limbs(pos[id]);
-                    for (const size_t terms : {size_t(4), size_t(8)}) {
-                        ExactPoint y = make_rounded(id, terms);
-                        if (limbs(y) >= cur_limbs || QPointEq()(y, pos[id])) break;
-                        if (occupied.count(y)) continue;
-                        const Eigen::Vector3d dy = to_d(y);
-                        Rat rem2(0.);
+                for (auto it = cand_round.begin(); it != cand_round.end();) {
+                    const uint32_t id = *it;
+                    const ExactPoint y4 = make_rounded(id, 4);
+                    if (limbs(y4) >= limbs(pos[id]) || QPointEq()(y4, pos[id])) {
+                        it = cand_round.erase(it);
+                    } else {
+                        ++it;
+                    }
+                }
+
+                if (!cand_round.empty()) {
+                    split_poly_set(cand_round);
+
+                    const auto cross3 = [](const ExactPoint& a, const ExactPoint& b, const ExactPoint& c) {
+                        Rat ab[3], ac[3];
                         for (int d = 0; d < 3; ++d) {
-                            const Rat dr = y[d] - pos[id][d];
-                            rem2 = rem2 + dr * dr;
+                            ab[d] = b[d] - a[d];
+                            ac[d] = c[d] - a[d];
                         }
-                        const double rem_d = std::sqrt(
-                            std::pow((y[0] - pos[id][0]).to_double(), 2) +
-                            std::pow((y[1] - pos[id][1]).to_double(), 2) +
-                            std::pow((y[2] - pos[id][2]).to_double(), 2));
-                        bool ok = true;
-                        if (const auto it = inc_of.find(id); it != inc_of.end()) {
-                            for (const size_t ti : it->second) {
-                                const IncTri& T = inc_tris[ti];
-                                const ExactPoint& A = (T.v[0] == id) ? y : pos[T.v[0]];
-                                const ExactPoint& B = (T.v[1] == id) ? y : pos[T.v[1]];
-                                const ExactPoint& C = (T.v[2] == id) ? y : pos[T.v[2]];
-                                if (T.dn0_norm > T.cerr0 + 1e-100 && rem_d > 0.0) {
-                                    const Eigen::Vector3d& da = (T.v[0] == id) ? dy : pos_d[T.v[0]];
-                                    const Eigen::Vector3d& db = (T.v[1] == id) ? dy : pos_d[T.v[1]];
-                                    const Eigen::Vector3d& dc = (T.v[2] == id) ? dy : pos_d[T.v[2]];
-                                    const Eigen::Vector3d e1 = db - da, e2 = dc - da;
-                                    const Eigen::Vector3d dcr = e1.cross(e2);
-                                    const double e1n = e1.norm(), e2n = e2.norm();
-                                    const double M = std::max({
-                                        da.cwiseAbs().maxCoeff(),
-                                        db.cwiseAbs().maxCoeff(),
-                                        dc.cwiseAbs().maxCoeff()});
-                                    const double cerr =
-                                        64 * eps_r * (e1n * e2n + M * (e1n + e2n)) + 1e-290;
-                                    const double dcr_n = dcr.norm();
-                                    if (T.dn0_norm - T.cerr0 > 16.0 * rem_d * (e1n + e2n + 1e-300) &&
-                                        dcr.dot(T.dn0) >
-                                            cerr * T.dn0_norm + T.cerr0 * dcr_n + cerr * T.cerr0 +
-                                                32 * eps_r * dcr_n * T.dn0_norm) {
-                                        continue;
+                        return ExactPoint{{
+                            ab[1] * ac[2] - ab[2] * ac[1],
+                            ab[2] * ac[0] - ab[0] * ac[2],
+                            ab[0] * ac[1] - ab[1] * ac[0]}};
+                    };
+
+                    constexpr double eps_r = std::numeric_limits<double>::epsilon();
+                    struct IncTri
+                    {
+                        std::array<uint32_t, 3> v;
+                        std::array<char, 3> axis_zero;
+                        mutable std::optional<ExactPoint> n0;
+                        mutable std::optional<Rat> n0_sq;
+                        mutable std::optional<Rat> edge2;
+                        mutable std::array<Rat, 3> edge2_2d;
+                        Eigen::Vector3d dn0;
+                        double dn0_norm = 0;
+                        double cerr0 = 0;
+                    };
+                    std::vector<IncTri> inc_tris;
+                    std::unordered_map<uint32_t, std::vector<size_t>> inc_of;
+                    std::unordered_map<QPoint, uint32_t, QPointHash, QPointEq> occupied;
+                    const auto reg_tri = [&](const std::vector<uint32_t>& v) {
+                        for (const uint32_t x : v) {
+                            occupied.emplace(pos[x], x);
+                        }
+                        if (v.size() != 3) return;
+                        bool any = false;
+                        for (const uint32_t x : v) {
+                            if (cand_round.count(x)) any = true;
+                        }
+                        if (!any) return;
+                        const size_t ti = inc_tris.size();
+                        const Eigen::Vector3d& d0 = pos_d[v[0]];
+                        const Eigen::Vector3d& d1 = pos_d[v[1]];
+                        const Eigen::Vector3d& d2 = pos_d[v[2]];
+                        const Eigen::Vector3d e01 = d1 - d0, e02 = d2 - d0;
+                        const Eigen::Vector3d dn0 = e01.cross(e02);
+                        const double e01n = e01.norm(), e20n = e02.norm();
+                        const double M0 = std::max(
+                            {d0.cwiseAbs().maxCoeff(), d1.cwiseAbs().maxCoeff(), d2.cwiseAbs().maxCoeff()});
+                        const double cerr0 =
+                            64.0 * eps_r * (e01n * e20n + M0 * (e01n + e20n)) + 1e-290;
+                        std::array<char, 3> az = {{0, 0, 0}};
+                        for (int d = 0; d < 3; ++d) {
+                            const int u1 = (d + 1) % 3, u2 = (d + 2) % 3;
+                            const bool eq1 =
+                                mpq_equal(pos[v[0]][u1].value, pos[v[1]][u1].value) &&
+                                mpq_equal(pos[v[0]][u1].value, pos[v[2]][u1].value);
+                            const bool eq2 =
+                                mpq_equal(pos[v[0]][u2].value, pos[v[1]][u2].value) &&
+                                mpq_equal(pos[v[0]][u2].value, pos[v[2]][u2].value);
+                            if (eq1 || eq2) az[d] = 1;
+                        }
+                        inc_tris.push_back(IncTri{
+                            {{v[0], v[1], v[2]}},
+                            az,
+                            std::nullopt,
+                            std::nullopt,
+                            std::nullopt,
+                            {{Rat(0.), Rat(0.), Rat(0.)}},
+                            dn0,
+                            dn0.norm(),
+                            cerr0});
+                        for (const uint32_t x : v) {
+                            if (cand_round.count(x)) inc_of[x].push_back(ti);
+                        }
+                    };
+                    for (const auto& mp : made) reg_tri(mp.v);
+                    for (const uint32_t pid : around) {
+                        if (polys[pid].alive) reg_tri(polys[pid].v);
+                    }
+                    const auto collides_grid = [&](const ExactPoint& y, const Eigen::Vector3d& dy) {
+                        const auto ka = key(dy - grid_pad(dy));
+                        const auto kb = key(dy + grid_pad(dy));
+                        for (int64_t gx = ka[0]; gx <= kb[0]; ++gx) {
+                            for (int64_t gy = ka[1]; gy <= kb[1]; ++gy) {
+                                for (int64_t gz = ka[2]; gz <= kb[2]; ++gz) {
+                                    const auto git = grid.find({{gx, gy, gz}});
+                                    if (git == grid.end()) continue;
+                                    for (const uint32_t pid : git->second) {
+                                        if (!polys[pid].alive) continue;
+                                        for (const uint32_t vx : polys[pid].v) {
+                                            const uint32_t rx = R(vx);
+                                            if (QPointEq()(pos[rx], y)) return true;
+                                        }
                                     }
-                                }
-                                if (!T.n0) T.n0 = cross3(pos[T.v[0]], pos[T.v[1]], pos[T.v[2]]);
-                                const ExactPoint& tn0 = *T.n0;
-                                const ExactPoint n1 = cross3(A, B, C);
-                                const Rat dot =
-                                    n1[0] * tn0[0] + n1[1] * tn0[1] + n1[2] * tn0[2];
-                                if (dot.get_sign() <= 0) {
-                                    ok = false;
-                                    break;
-                                }
-                                const Rat n0_sq =
-                                    tn0[0] * tn0[0] + tn0[1] * tn0[1] + tn0[2] * tn0[2];
-                                Rat edge2(0.);
-                                for (int d = 0; d < 3; ++d) {
-                                    const Rat ab = pos[T.v[1]][d] - pos[T.v[0]][d];
-                                    const Rat ac = pos[T.v[2]][d] - pos[T.v[0]][d];
-                                    edge2 = edge2 + ab * ab + ac * ac;
-                                }
-                                if ((k64_r * rem2 * edge2) >= n0_sq) {
-                                    ok = false;
-                                    break;
                                 }
                             }
                         }
-                        if (!ok) continue;
-                        occupied.erase(pos[id]);
-                        pos[id] = std::move(y);
-                        pos_d[id] = dy;
-                        occupied.emplace(pos[id], id);
-                        rounded.insert(id);
-                        changed.emplace_back(id, dy);
-                        break;
+                        return false;
+                    };
+
+                    const Rat k64_r(64.);
+                    for (const uint32_t id : cand_round) {
+                        const size_t cur_limbs = limbs(pos[id]);
+                        for (const size_t terms : {size_t(4), size_t(8), size_t(12)}) {
+                            ExactPoint y = make_rounded(id, terms);
+                            if (limbs(y) >= cur_limbs || QPointEq()(y, pos[id])) break;
+                            const Eigen::Vector3d dy = to_d(y);
+                            if (occupied.count(y) || collides_grid(y, dy)) continue;
+                            Rat dr_sq[3];
+                            Rat rem2(0.);
+                            for (int d = 0; d < 3; ++d) {
+                                const Rat dr = y[d] - pos[id][d];
+                                dr_sq[d] = dr * dr;
+                                rem2 = rem2 + dr_sq[d];
+                            }
+                            const double rem_d =
+                                std::abs((y[0] - pos[id][0]).to_double()) +
+                                std::abs((y[1] - pos[id][1]).to_double()) +
+                                std::abs((y[2] - pos[id][2]).to_double());
+                            bool ok = true;
+                            if (const auto it = inc_of.find(id); it != inc_of.end()) {
+                                for (const size_t ti : it->second) {
+                                    const IncTri& T = inc_tris[ti];
+                                    const ExactPoint& A = (T.v[0] == id) ? y : pos[T.v[0]];
+                                    const ExactPoint& B = (T.v[1] == id) ? y : pos[T.v[1]];
+                                    const ExactPoint& C = (T.v[2] == id) ? y : pos[T.v[2]];
+                                    if (T.dn0_norm > T.cerr0 + 1e-100 && rem_d > 0.0) {
+                                        const Eigen::Vector3d& da = (T.v[0] == id) ? dy : pos_d[T.v[0]];
+                                        const Eigen::Vector3d& db = (T.v[1] == id) ? dy : pos_d[T.v[1]];
+                                        const Eigen::Vector3d& dc = (T.v[2] == id) ? dy : pos_d[T.v[2]];
+                                        const Eigen::Vector3d e1 = db - da, e2 = dc - da;
+                                        const Eigen::Vector3d dcr = e1.cross(e2);
+                                        const double e1n = e1.norm(), e2n = e2.norm();
+                                        const double M = std::max({
+                                            da.cwiseAbs().maxCoeff(),
+                                            db.cwiseAbs().maxCoeff(),
+                                            dc.cwiseAbs().maxCoeff()});
+                                        const double cerr =
+                                            64 * eps_r * (e1n * e2n + M * (e1n + e2n)) + 1e-290;
+                                        const double move_bound =
+                                            16.0 * rem_d * (e1n + e2n + 1e-300);
+                                        int dom_d = 0;
+                                        if (std::abs(T.dn0[1]) > std::abs(T.dn0[dom_d])) dom_d = 1;
+                                        if (std::abs(T.dn0[2]) > std::abs(T.dn0[dom_d])) dom_d = 2;
+                                        if (std::abs(T.dn0[dom_d]) - T.cerr0 > move_bound &&
+                                            std::abs(dcr[dom_d]) > cerr &&
+                                            dcr[dom_d] * T.dn0[dom_d] > 0.0) {
+                                            continue;
+                                        }
+                                    }
+                                    if (!T.n0) {
+                                        T.n0 = cross3(pos[T.v[0]], pos[T.v[1]], pos[T.v[2]]);
+                                        const ExactPoint& tn = *T.n0;
+                                        T.n0_sq = tn[0] * tn[0] + tn[1] * tn[1] + tn[2] * tn[2];
+                                        Rat ab_sq[3], ac_sq[3];
+                                        Rat e2(0.);
+                                        for (int d = 0; d < 3; ++d) {
+                                            const Rat ab = pos[T.v[1]][d] - pos[T.v[0]][d];
+                                            const Rat ac = pos[T.v[2]][d] - pos[T.v[0]][d];
+                                            ab_sq[d] = ab * ab;
+                                            ac_sq[d] = ac * ac;
+                                            e2 = e2 + ab_sq[d] + ac_sq[d];
+                                        }
+                                        T.edge2 = e2;
+                                        for (int d = 0; d < 3; ++d) {
+                                            const int u1 = (d + 1) % 3, u2 = (d + 2) % 3;
+                                            T.edge2_2d[d] = ab_sq[u1] + ab_sq[u2] + ac_sq[u1] + ac_sq[u2];
+                                        }
+                                    }
+                                    if (T.n0_sq->get_sign() <= 0) {
+                                        ok = false;
+                                        break;
+                                    }
+                                    const ExactPoint& tn0 = *T.n0;
+                                    int dom_q = 0;
+                                    if (abs(tn0[1]) > abs(tn0[dom_q])) dom_q = 1;
+                                    if (abs(tn0[2]) > abs(tn0[dom_q])) dom_q = 2;
+                                    const ExactPoint n1 = cross3(A, B, C);
+                                    if (n1[dom_q].get_sign() != tn0[dom_q].get_sign()) {
+                                        ok = false;
+                                        break;
+                                    }
+                                    {
+                                        const int u1 = (dom_q + 1) % 3, u2 = (dom_q + 2) % 3;
+                                        const Rat rem2_2d = dr_sq[u1] + dr_sq[u2];
+                                        if ((k64_r * rem2_2d * T.edge2_2d[dom_q]) >=
+                                            tn0[dom_q] * tn0[dom_q]) {
+                                            ok = false;
+                                            break;
+                                        }
+                                    }
+                                    if (!ok) break;
+                                    if ((k64_r * rem2 * (*T.edge2)) >= (*T.n0_sq)) {
+                                        ok = false;
+                                        break;
+                                    }
+                                }
+                            }
+                            if (!ok) continue;
+                            occupied.erase(pos[id]);
+                            pos[id] = std::move(y);
+                            pos_d[id] = dy;
+                            ++pos_ver[id];
+                            occupied.emplace(pos[id], id);
+                            rounded.insert(id);
+                            changed.emplace_back(id, dy);
+                            break;
+                        }
                     }
                 }
             }
@@ -6766,13 +7657,13 @@ VolumeMap::map_surfaces(const VolumeSurfaceMesh& in, const bool forward, VolumeS
                 }
                 return false;
             };
-            const auto external_holds_vert = [&](const uint32_t u, const size_t skip_p) {
-                for (size_t i = 0; i < pool.size(); ++i) {
-                    if (i == skip_p || pool[i].v.size() < 3) continue;
-                    for (const uint32_t x : pool[i].v) {
-                        if (x == u) return true;
-                    }
-                }
+            std::unordered_map<uint32_t, int> pool_v_count;
+            for (const auto& mp : pool) {
+                if (mp.v.size() < 3) continue;
+                for (const uint32_t x : mp.v) ++pool_v_count[x];
+            }
+            const auto external_holds_vert = [&](const uint32_t u) {
+                if (pool_v_count[u] > 1) return true;
                 const Eigen::Vector3d& du = pos_d[u];
                 auto ka = key(du - grid_pad(du)), kb = key(du + grid_pad(du));
                 for (int d = 0; d < 3; ++d) {
@@ -6813,6 +7704,7 @@ VolumeMap::map_surfaces(const VolumeSurfaceMesh& in, const bool forward, VolumeS
             bool merged_any = true;
             while (merged_any) {
                 merged_any = false;
+                std::vector<char> busy(pool.size(), 0);
                 std::map<std::pair<uint32_t, uint32_t>, std::vector<std::tuple<size_t, size_t, bool>>>
                     edge_inc;
                 for (size_t pi = 0; pi < pool.size(); ++pi) {
@@ -6827,7 +7719,7 @@ VolumeMap::map_surfaces(const VolumeSurfaceMesh& in, const bool forward, VolumeS
                     if (inc.size() != 2) continue;
                     auto [p, ip, dir_p] = inc[0];
                     auto [q, iq, dir_q] = inc[1];
-                    if (p == q || dir_p == dir_q) continue;
+                    if (p == q || dir_p == dir_q || busy[p] || busy[q]) continue;
                     if (p > q) {
                         std::swap(p, q);
                         std::swap(ip, iq);
@@ -6839,6 +7731,7 @@ VolumeMap::map_surfaces(const VolumeSurfaceMesh& in, const bool forward, VolumeS
                     }
                     const auto& vp = pool[p].v;
                     const auto& vq = pool[q].v;
+                    if (vp.size() < 3 || vq.size() < 3) continue;
                     if (vp.size() + vq.size() - 2 > 24) continue;
                     if (!tried_merge.emplace(p, pver[p], q, pver[q]).second) continue;
                     const uint32_t a = vp[ip], b = vp[(ip + 1) % vp.size()];
@@ -6921,7 +7814,7 @@ VolumeMap::map_surfaces(const VolumeSurfaceMesh& in, const bool forward, VolumeS
                     bool coplanar = true;
                     for (const uint32_t x : vq) {
                         if (x == A0 || x == A1 || x == A2) continue;
-                        if (exact_det_sign(pos[A0], pos[A1], pos[A2], pos[x]) != 0) {
+                        if (is_non_coplanar_4(A0, A1, A2, x)) {
                             coplanar = false;
                             break;
                         }
@@ -6929,7 +7822,7 @@ VolumeMap::map_surfaces(const VolumeSurfaceMesh& in, const bool forward, VolumeS
                     for (const uint32_t x : vp) {
                         if (!coplanar) break;
                         if (x == A0 || x == A1 || x == A2) continue;
-                        if (exact_det_sign(pos[A0], pos[A1], pos[A2], pos[x]) != 0) {
+                        if (is_non_coplanar_4(A0, A1, A2, x)) {
                             coplanar = false;
                             break;
                         }
@@ -7043,6 +7936,8 @@ VolumeMap::map_surfaces(const VolumeSurfaceMesh& in, const bool forward, VolumeS
                     if (!convex_ok || pos_turns < 3) continue;
 
                     pool[q].v.clear();
+                    --pool_v_count[a];
+                    --pool_v_count[b];
                     // Drop collinear degree-2 endpoints a or b if held by no other polygon
                     for (const uint32_t end_v : {a, b}) {
                         if (L.size() <= 3) break;
@@ -7053,14 +7948,16 @@ VolumeMap::map_surfaces(const VolumeSurfaceMesh& in, const bool forward, VolumeS
                                 L[(idx + L.size() - 1) % L.size()],
                                 L[idx],
                                 L[(idx + 1) % L.size()]) == 0 &&
-                            !external_holds_vert(end_v, p)) {
+                            !external_holds_vert(end_v)) {
                             L.erase(it_e);
+                            --pool_v_count[end_v];
                         }
                     }
                     pool[p].v = std::move(L);
                     ++pver[p];
+                    busy[p] = 1;
+                    busy[q] = 1;
                     merged_any = true;
-                    break;
                 }
             }
             for (auto& mp : pool) {
@@ -7087,7 +7984,8 @@ VolumeMap::map_surfaces(const VolumeSurfaceMesh& in, const bool forward, VolumeS
         if (fresh) out_pos.push_back(pos[v]);
         return it->second;
     };
-    for (const Poly& P : polys) {
+    for (size_t pi_out = 0; pi_out < polys.size(); ++pi_out) {
+        const Poly& P = polys[pi_out];
         if (!P.alive || P.v.size() < 3) continue;
         ++st.polygons_out;
         if (P.v.size() == 3) {
@@ -7132,8 +8030,10 @@ VolumeMap::map_surfaces(const VolumeSurfaceMesh& in, const bool forward, VolumeS
         }
         extend_tail(u, kBaseTail);
     }
-    // Ensure emitted expansions never collide on distinct vertices and keep every sliver
+    // Stage 1: ensure emitted expansions never collide on distinct vertices and keep every sliver
     // triangle's truncation residual well below its altitude (|rem| < h_T / 8) and oriented.
+    // Stage 2: certify via exact BVH intersection testing on `emit_pos` that truncation introduces
+    // zero self-intersections or spurious sheet crossings, escalating tails locally where needed.
     {
         const auto cross_out = [](const ExactPoint& a, const ExactPoint& b, const ExactPoint& c) {
             Rat ab[3], ac[3];
@@ -7148,7 +8048,7 @@ VolumeMap::map_surfaces(const VolumeSurfaceMesh& in, const bool forward, VolumeS
         };
         constexpr double eps_out = std::numeric_limits<double>::epsilon();
         const Rat k64(64.);
-        for (int pass = 0; pass < 4; ++pass) {
+        for (int pass = 0; pass < 8; ++pass) {
             std::set<size_t> need_more;
             std::unordered_map<QPoint, size_t, QPointHash, QPointEq> seen_emit;
             seen_emit.reserve(emit_pos.size());
@@ -7171,28 +8071,63 @@ VolumeMap::map_surfaces(const VolumeSurfaceMesh& in, const bool forward, VolumeS
                     da.cwiseAbs().maxCoeff(),
                     db.cwiseAbs().maxCoeff(),
                     dc.cwiseAbs().maxCoeff()});
-                const double cerr = 64 * eps_out * (e1n * e2n + M * (e1n + e2n)) + 1e-200;
-                if (e1.cross(e2).norm() > cerr) continue;
+                double rem_max_d = 0.0;
+                for (const size_t u : {a, b, c}) {
+                    rem_max_d = std::max(
+                        rem_max_d,
+                        std::abs(rem[u][0].to_double()) +
+                            std::abs(rem[u][1].to_double()) +
+                            std::abs(rem[u][2].to_double()));
+                }
+                const double cerr =
+                    64 * eps_out * (e1n * e2n + M * (e1n + e2n)) +
+                    16.0 * rem_max_d * (e1n + e2n + 1e-300) + 1e-290;
+                const Eigen::Vector3d dcr = e1.cross(e2);
+                int dom_d = 0;
+                if (std::abs(dcr[1]) > std::abs(dcr[dom_d])) dom_d = 1;
+                if (std::abs(dcr[2]) > std::abs(dcr[dom_d])) dom_d = 2;
+                if (std::abs(dcr[dom_d]) > cerr) continue;
 
                 const ExactPoint n0 = cross_out(out_pos[a], out_pos[b], out_pos[c]);
                 const ExactPoint n1 = cross_out(emit_pos[a], emit_pos[b], emit_pos[c]);
-                const Rat dot = n1[0] * n0[0] + n1[1] * n0[1] + n1[2] * n0[2];
-                bool bad = dot.get_sign() <= 0;
-                if (!bad) {
+                int dom_q = 0;
+                if (abs(n0[1]) > abs(n0[dom_q])) dom_q = 1;
+                if (abs(n0[2]) > abs(n0[dom_q])) dom_q = 2;
+                bool bad = (n0[dom_q].get_sign() != 0) &&
+                           (n1[dom_q].get_sign() != n0[dom_q].get_sign());
+                if (!bad && n0[dom_q].get_sign() != 0) {
                     const Rat n0_sq = n0[0] * n0[0] + n0[1] * n0[1] + n0[2] * n0[2];
-                    Rat edge2(0.);
+                    Rat ab_sq[3], ac_sq[3], edge2(0.);
                     for (int d = 0; d < 3; ++d) {
                         const Rat ab = out_pos[b][d] - out_pos[a][d];
                         const Rat ac = out_pos[c][d] - out_pos[a][d];
-                        edge2 = edge2 + ab * ab + ac * ac;
+                        ab_sq[d] = ab * ab;
+                        ac_sq[d] = ac * ac;
+                        edge2 = edge2 + ab_sq[d] + ac_sq[d];
                     }
+                    Rat rem_sq[3][3];
                     Rat rem2(0.);
-                    for (const size_t u : {a, b, c}) {
-                        const Rat r2 =
-                            rem[u][0] * rem[u][0] + rem[u][1] * rem[u][1] + rem[u][2] * rem[u][2];
+                    const std::array<size_t, 3> tv = {{a, b, c}};
+                    for (int vi = 0; vi < 3; ++vi) {
+                        const size_t u = tv[vi];
+                        Rat r2(0.);
+                        for (int d = 0; d < 3; ++d) {
+                            rem_sq[vi][d] = rem[u][d] * rem[u][d];
+                            r2 = r2 + rem_sq[vi][d];
+                        }
                         if (r2 > rem2) rem2 = r2;
                     }
                     bad = (k64 * rem2 * edge2) >= n0_sq;
+                    if (!bad) {
+                        const int u1 = (dom_q + 1) % 3, u2 = (dom_q + 2) % 3;
+                        const Rat e2_2d = ab_sq[u1] + ab_sq[u2] + ac_sq[u1] + ac_sq[u2];
+                        Rat r2_2d(0.);
+                        for (int vi = 0; vi < 3; ++vi) {
+                            const Rat rv = rem_sq[vi][u1] + rem_sq[vi][u2];
+                            if (rv > r2_2d) r2_2d = rv;
+                        }
+                        bad = (k64 * r2_2d * e2_2d) >= n0[dom_q] * n0[dom_q];
+                    }
                 }
                 if (bad) {
                     for (const size_t u : {a, b, c}) {
@@ -7201,8 +8136,125 @@ VolumeMap::map_surfaces(const VolumeSurfaceMesh& in, const bool forward, VolumeS
                 }
             }
             if (need_more.empty()) break;
-            for (const size_t u : need_more) extend_tail(u, 4);
+            size_t extended = 0;
+            for (const size_t u : need_more) {
+                const size_t before_t = out.vertices[u].tail.size();
+                extend_tail(u, 3);
+                extended += (out.vertices[u].tail.size() > before_t);
+            }
+            if (extended == 0) break;
         }
+
+        if (out.triangles.size() >= 2) {
+            const size_t nv = out.vertices.size();
+            std::vector<CertDP> D1_em(nv), D2_em(nv, {{0.0, 0.0, 0.0}});
+            std::vector<double> E2_em(nv, 0.0), err_u(nv, 0.0);
+            const auto sync_dd = [&](const size_t u) {
+                const VolumePoint& vp = out.vertices[u];
+                D1_em[u] = {{vp.position[0], vp.position[1], vp.position[2]}};
+                if (!vp.tail.empty()) {
+                    D2_em[u] = {{vp.tail[0][0], vp.tail[0][1], vp.tail[0][2]}};
+                    err_u[u] = 2.02 * vp.tail[0].cwiseAbs().maxCoeff() + 1e-308;
+                    if (vp.tail.size() >= 2) {
+                        const double t1 = vp.tail[1].cwiseAbs().maxCoeff();
+                        E2_em[u] = 2.02 * t1 + 1e-308;
+                    } else {
+                        E2_em[u] = 0.0;
+                    }
+                } else {
+                    D2_em[u] = {{0.0, 0.0, 0.0}};
+                    E2_em[u] = 0.0;
+                    err_u[u] = 0.0;
+                }
+            };
+            for (size_t u = 0; u < nv; ++u) sync_dd(u);
+            std::vector<std::pair<CertDP, CertDP>> B_em(out.triangles.size());
+            std::vector<double> tri_err(out.triangles.size(), 0.0);
+            std::vector<std::vector<uint32_t>> v_tris(nv);
+            for (uint32_t ti = 0; ti < uint32_t(out.triangles.size()); ++ti) {
+                const auto& tv = out.triangles[ti].v;
+                CertDP lo = D1_em[tv[0]], hi = lo;
+                double e_ti = 0.0, m_ti = 0.0;
+                for (const uint32_t v : tv) {
+                    v_tris[v].push_back(ti);
+                    e_ti = std::max(e_ti, err_u[v]);
+                    for (int d = 0; d < 3; ++d) {
+                        lo[d] = std::min(lo[d], D1_em[v][d]);
+                        hi[d] = std::max(hi[d], D1_em[v][d]);
+                        m_ti = std::max(m_ti, std::abs(D1_em[v][d]));
+                    }
+                }
+                tri_err[ti] = e_ti;
+                const double pad_ti = 2.0 * e_ti + 4.0 * kCertU * m_ti + 1e-308;
+                for (int d = 0; d < 3; ++d) {
+                    lo[d] -= pad_ti;
+                    hi[d] += pad_ti;
+                }
+                B_em[ti] = {lo, hi};
+            }
+            CertBvh bvh_em;
+            bvh_em.build(B_em);
+            const auto x_em = [&](const uint32_t u) -> const QPoint& { return emit_pos[u]; };
+            const auto d_em = [&](const uint32_t u) -> const CertDP& { return D1_em[u]; };
+
+            std::vector<uint32_t> dirty_tris;
+            std::vector<char> is_dirty(out.triangles.size(), 0);
+            for (int pass = 0; pass < 12; ++pass) {
+                std::set<size_t> need_more;
+                const auto flag_pair = [&](const uint32_t a, const uint32_t b) {
+                    const double err_ab = std::max(tri_err[a], tri_err[b]);
+                    if (!cert_triangles_meet(
+                            out.triangles[a].v,
+                            out.triangles[b].v,
+                            x_em,
+                            d_em,
+                            err_ab,
+                            &D1_em,
+                            &D2_em,
+                            &E2_em)) {
+                        return;
+                    }
+                    for (const uint32_t u : out.triangles[a].v) {
+                        if (has_rem(rem[u])) need_more.insert(u);
+                    }
+                    for (const uint32_t u : out.triangles[b].v) {
+                        if (has_rem(rem[u])) need_more.insert(u);
+                    }
+                };
+                if (pass == 0) {
+                    bvh_em.self_pairs(B_em, flag_pair);
+                } else {
+                    for (const uint32_t ta : dirty_tris) {
+                        bvh_em.query(B_em, B_em[ta].first, B_em[ta].second, [&](const uint32_t tb) {
+                            if (ta == tb) return true;
+                            if (is_dirty[tb] && tb < ta) return true;
+                            flag_pair(std::min(ta, tb), std::max(ta, tb));
+                            return true;
+                        });
+                    }
+                    for (const uint32_t ta : dirty_tris) is_dirty[ta] = 0;
+                    dirty_tris.clear();
+                }
+                if (need_more.empty()) break;
+                size_t extended = 0;
+                for (const size_t u : need_more) {
+                    const size_t before_t = out.vertices[u].tail.size();
+                    extend_tail(u, 3);
+                    if (out.vertices[u].tail.size() > before_t) {
+                        ++extended;
+                        sync_dd(u);
+                        for (const uint32_t ti : v_tris[u]) {
+                            if (!is_dirty[ti]) {
+                                is_dirty[ti] = 1;
+                                dirty_tris.push_back(ti);
+                            }
+                        }
+                    }
+                }
+                if (extended == 0 || dirty_tris.empty()) break;
+            }
+        }
+
         // Any pair separated below IEEE-754 subnormal minimum (~5e-324) has identical finite
         // double expansions: merge them so no duplicate vertex or zero-area needle is emitted.
         std::unordered_map<QPoint, uint32_t, QPointHash, QPointEq> final_canon;
