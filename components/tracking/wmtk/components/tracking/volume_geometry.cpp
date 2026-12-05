@@ -259,7 +259,8 @@ std::optional<StarPatch> StarPatch::make(const Tets& T, const Positions& P, cons
         if (Qp->size() < P.size()) return std::nullopt;
         S.m_Q = *Qp;
         S.m_off.assign(P.size(), 0.);
-        for (const Vid v : vertices_of(T)) {
+        const auto verts = vertices_of(T);
+        for (const Vid v : verts) {
             if (S.m_Q[v] == to_q(P[v])) continue;
             S.m_off_doubles = true;
             double d = 0;
@@ -269,10 +270,21 @@ std::optional<StarPatch> StarPatch::make(const Tets& T, const Positions& P, cons
             }
             S.m_off[v] = P[v].allFinite() ? d : kInf;
         }
+        if (S.m_off_doubles) {
+            S.m_Pdd.resize(P.size());
+            for (const Vid v : verts) {
+                S.m_Pdd[v] = S.m_off[v] == 0 ? dd::of(P[v]) : dd::of(S.m_Q[v]);
+            }
+        }
     }
     const auto sign_of = [&](const Vid a, const Vid b, const Vid c, const Vid d) {
-        return Qp ? qdet(S.m_Q[a], S.m_Q[b], S.m_Q[c], S.m_Q[d]).get_sign()
-                  : orient(P[a], P[b], P[c], P[d]);
+        if (!Qp || !S.m_off_doubles) return orient(P[a], P[b], P[c], P[d]);
+        if (S.m_off[a] == 0 && S.m_off[b] == 0 && S.m_off[c] == 0 && S.m_off[d] == 0) {
+            return orient(P[a], P[b], P[c], P[d]);
+        }
+        const int ds = dd::orient(S.m_Pdd[a], S.m_Pdd[b], S.m_Pdd[c], S.m_Pdd[d]).sign();
+        if (ds != 0) return ds;
+        return qdet(S.m_Q[a], S.m_Q[b], S.m_Q[c], S.m_Q[d]).get_sign();
     };
     std::map<Tri, std::vector<Vid>> opp;
     for (const Tet& t : T) {
@@ -324,6 +336,7 @@ size_t StarPatch::bytes() const
 {
     return sizeof(*this) + m_T.capacity() * sizeof(Tet) +
            (m_P.capacity() + normals.capacity() + corners.capacity()) * sizeof(Eigen::Vector3d) +
+           m_Pdd.capacity() * sizeof(dd::Point) +
            (m_F.capacity() + m_Fo.capacity()) * sizeof(Tri) +
            m_index.capacity() * sizeof(m_index[0]);
 }
@@ -360,7 +373,11 @@ bool StarPatch::sees_all(const Eigen::Vector3d& s) const
 
 bool StarPatch::sees_all(const QPoint& s) const
 {
+    const dd::Point sd = dd::of(s);
     for (const Tri& g : m_Fo) {
+        const int ds = dd::orient(dd_exact(g[0]), dd_exact(g[1]), dd_exact(g[2]), sd).sign();
+        if (ds > 0) return false;
+        if (ds < 0) continue;
         if (qdet(exact(g[0]), exact(g[1]), exact(g[2]), s).get_sign() >= 0) return false;
     }
     return true;
@@ -371,6 +388,7 @@ bool StarPatch::set_centre(const Eigen::Vector3d& s)
     if (!sees_all(s)) return false;
     m_s = s;
     m_sq = to_q(s);
+    m_sdd = dd::of(s);
     m_centre_double = true;
     return true;
 }
@@ -380,6 +398,7 @@ bool StarPatch::set_centre(const QPoint& s)
     if (!sees_all(s)) return false;
     m_sq = s;
     m_s = to_d(s);
+    m_sdd = dd::of(s);
     m_centre_double = to_q(m_s) == s;
     return true;
 }
@@ -557,6 +576,153 @@ StarPatch::Located StarPatch::locate(const Eigen::Vector3d& y, bool* exact) cons
     best.b = exact_barycentric(y, m_P[t[0]], m_P[t[1]], m_P[t[2]], m_P[t[3]]).cwiseMax(0.);
     best.b /= best.b.sum();
     return best;
+}
+
+dd::Point StarPatch::dd_exact(const Vid v) const
+{
+    if (!m_off_doubles || m_off[v] == 0) return dd::of(m_P[v]);
+    return m_Pdd[v];
+}
+
+bool StarPatch::same_position(const Vid v, const StarPatch& o) const
+{
+    const bool here = !has_exact() || m_off.empty() || m_off[v] == 0;
+    const bool there = !o.has_exact() || o.m_off.empty() || o.m_off[v] == 0;
+    if (here && there) return m_P[v] == o.m_P[v];
+    if (here != there) return false; // one at its double, the other off it
+    return m_Q[v] == o.m_Q[v];
+}
+
+bool StarPatch::same_centre(const StarPatch& o) const
+{
+    if (m_centre_double && o.m_centre_double) return m_s == o.m_s;
+    if (m_centre_double != o.m_centre_double) return false;
+    return m_sq == o.m_sq;
+}
+
+namespace {
+
+/// The box of p, grown by its bounds (rounded outwards).
+std::pair<Eigen::Vector3d, Eigen::Vector3d> dd_box(const dd::Point& p)
+{
+    Eigen::Vector3d lo, hi;
+    for (int d = 0; d < 3; ++d) {
+        lo[d] = p[d].lower();
+        hi[d] = p[d].upper();
+    }
+    return {lo, hi};
+}
+
+/// p's coordinates in the tet c, if the bounds prove p strictly inside it.
+std::optional<std::array<dd::Bounded, 4>> dd_inside(const dd::Point& p, const std::array<dd::Point, 4>& c)
+{
+    std::array<dd::Bounded, 4> l;
+    if (dd_where(p, c, &l) > 0) return l;
+    return std::nullopt;
+}
+
+} // namespace
+
+int dd_where(const dd::Point& p, const std::array<dd::Point, 4>& c, std::array<dd::Bounded, 4>* l)
+{
+    const dd::Bounded V = dd::orient(c[0], c[1], c[2], c[3]);
+    const int sv = V.sign();
+    if (sv == 0) return 0;
+    std::array<dd::Bounded, 4> num;
+    bool all_in = true;
+    for (int k = 0; k < 4; ++k) {
+        std::array<const dd::Point*, 4> w = {{&c[0], &c[1], &c[2], &c[3]}};
+        w[k] = &p;
+        num[k] = dd::orient(*w[0], *w[1], *w[2], *w[3]);
+        const int s = num[k].sign();
+        // one coordinate provably negative: out, whatever the others
+        if (s == -sv) return -1;
+        if (s != sv) all_in = false;
+    }
+    if (!all_in) return 0;
+    if (l) {
+        for (int k = 0; k < 4; ++k) {
+            if (!dd::divide(num[k], V, (*l)[k])) return 0;
+        }
+    }
+    return 1;
+}
+
+std::optional<StarPatch::DDExit> StarPatch::exit_dd(const dd::Point& x) const
+{
+    const dd::Point& s = m_sdd;
+    Eigen::Vector3d xd;
+    for (int d = 0; d < 3; ++d) xd[d] = x[d].v.hi;
+    const size_t first = exit(xd).face;
+    const auto try_face = [&](const size_t k) -> std::optional<DDExit> {
+        const Tri& g = m_Fo[k];
+        const dd::Point A = dd_exact(g[0]), B = dd_exact(g[1]), C = dd_exact(g[2]);
+        const dd::Bounded V = dd::orient(A, B, C, s);
+        if (V.sign() == 0) return std::nullopt;
+        std::array<dd::Bounded, 3> l;
+        const std::array<dd::Bounded, 3> num = {
+            {dd::orient(x, B, C, s), dd::orient(A, x, C, s), dd::orient(A, B, x, s)}};
+        for (int i = 0; i < 3; ++i) {
+            if (num[i].sign() != V.sign()) return std::nullopt;
+            if (!dd::divide(num[i], V, l[i])) return std::nullopt;
+        }
+        DDExit out;
+        out.face = k;
+        out.t = l[0] + l[1] + l[2];
+        const Tri& f = m_F[k];
+        for (int i = 0; i < 3; ++i) {
+            const int at = int(std::find(f.begin(), f.end(), g[i]) - f.begin());
+            if (!dd::divide(l[i], out.t, out.w[at])) return std::nullopt;
+        }
+        return out;
+    };
+    if (auto e = try_face(first)) return e;
+    for (size_t k = 0; k < m_Fo.size(); ++k) {
+        if (k == first) continue;
+        if (auto e = try_face(k)) return e;
+    }
+    return std::nullopt;
+}
+
+std::optional<std::pair<size_t, std::array<dd::Bounded, 4>>> StarPatch::locate_dd(const dd::Point& y) const
+{
+    const auto [ylo, yhi] = dd_box(y);
+    Eigen::Vector3d yd;
+    for (int d = 0; d < 3; ++d) yd[d] = y[d].v.hi;
+    const auto try_tet = [&](const size_t k) -> std::optional<std::pair<size_t, std::array<dd::Bounded, 4>>> {
+        const Tet& t = m_T[k];
+        Eigen::Vector3d lo = m_P[t[0]], hi = lo;
+        double ev = 0;
+        for (int c = 0; c < 4; ++c) {
+            lo = lo.cwiseMin(m_P[t[c]]);
+            hi = hi.cwiseMax(m_P[t[c]]);
+            if (!m_off.empty()) ev = std::max(ev, m_off[t[c]]);
+        }
+        const Eigen::Vector3d pad(
+            dd::up(ev + 2 * dd::kU * std::max(std::abs(lo[0]), std::abs(hi[0]))),
+            dd::up(ev + 2 * dd::kU * std::max(std::abs(lo[1]), std::abs(hi[1]))),
+            dd::up(ev + 2 * dd::kU * std::max(std::abs(lo[2]), std::abs(hi[2]))));
+        if (((yhi.array() < lo.array() - pad.array()) || (ylo.array() > hi.array() + pad.array())).any()) {
+            return std::nullopt;
+        }
+        const std::array<dd::Point, 4> c = {{dd_exact(t[0]), dd_exact(t[1]), dd_exact(t[2]), dd_exact(t[3])}};
+        if (auto l = dd_inside(y, c)) return std::make_pair(k, *l);
+        return std::nullopt;
+    };
+    // the box filter first, then the tets whose doubles hold yd before the others
+    std::vector<size_t> later;
+    for (size_t k = 0; k < m_T.size(); ++k) {
+        const Tet& t = m_T[k];
+        if (outside_of(yd, m_P[t[0]], m_P[t[1]], m_P[t[2]], m_P[t[3]]).faces != 0) {
+            later.push_back(k);
+            continue;
+        }
+        if (auto r = try_tet(k)) return r;
+    }
+    for (const size_t k : later) {
+        if (auto r = try_tet(k)) return r;
+    }
+    return std::nullopt;
 }
 
 std::optional<size_t> StarPatch::index_of(const Tet& t) const

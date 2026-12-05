@@ -128,6 +128,13 @@ struct VolumeHistory
     static VolumeHistory from_bytes(const std::vector<uint8_t>& bytes);
 };
 
+/// Rounds h's exact positions (VolumeEdit::exact, moved_exact) to 106 bits -- each its double
+/// plus a double low part, which the file stores in 24 bytes -- wherever that keeps every tet
+/// of every edit holding the vertex turned the way its exact positions turn it (never flat):
+/// the same vertex at the same exact position rounds the same way in every edit, and one that
+/// would flatten or turn over a tet keeps its rational. Returns the positions kept exact.
+size_t round_exact_to_dd(VolumeHistory& h);
+
 /// Whether `bytes` are a volume history's, by their header -- what read_history and
 /// write_history take as well as a surface's or curves' history. Throws, `name` in the message,
 /// for a volume history of a version this build does not read.

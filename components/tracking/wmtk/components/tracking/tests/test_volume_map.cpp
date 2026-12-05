@@ -157,6 +157,92 @@ TEST_CASE("volume-history-exact-positions", "[volume_map]")
     CHECK_THROWS_AS(history::VolumeHistory::from_bytes(v3), std::runtime_error);
 }
 
+TEST_CASE("volume-history-v4-low-parts", "[volume_map]")
+{
+    // Version 4: an exact position 106 bits hold is stored as its double's low part (24 bytes),
+    // any other as rationals; version 3 (low parts only, the double-double branch's) is read
+    // still. round_exact_to_dd() rounds exact positions to 106 bits where every tet they are in
+    // stays turned the same way, and keeps the rational of one that would flatten a tet.
+    using R = wmtk::Rational;
+    const auto same = [](const history::ExactPoint& a, const history::ExactPoint& b) {
+        return a[0] == b[0] && a[1] == b[1] && a[2] == b[2];
+    };
+    const auto dd_point = [](const Eigen::Vector3d& p, const Eigen::Vector3d& lo) {
+        return history::ExactPoint{{R(p[0]) + R(lo[0]), R(p[1]) + R(lo[1]), R(p[2]) + R(lo[2])}};
+    };
+    const auto make = [](const std::vector<Eigen::Vector3d>& P) {
+        history::VolumeHistory h;
+        h.regions = {{}};
+        history::VolumeEdit e;
+        e.op = history::VolumeOp::smooth;
+        e.first_edit = 0;
+        e.n_edits = 1;
+        e.vertices = {0, 1, 2, 3, 4};
+        e.positions = P;
+        e.surface_before = {0, 1, 2, 3, 4};
+        e.surface_after = e.surface_before;
+        e.tets = {{{0, 1, 2, 3}}, {{1, 2, 3, 4}}};
+        e.regions = {0, 0};
+        e.op_vertices = {4};
+        h.edits.push_back(e);
+        return h;
+    };
+    const std::vector<Eigen::Vector3d> P = {{0.25, 0.25, 0.25}, {1, 0, 0}, {0, 1, 0}, {0, 0, 1}, {1, 1, 1}};
+    {
+        // a low part and a rational, through the bytes exactly
+        history::VolumeHistory h = make(P);
+        const Eigen::Vector3d lo(0x1p-60, -0x1p-61, 0x1p-62);
+        h.edits[0].exact[0] = dd_point(P[0], lo);
+        h.edits[0].moved = {{4, Eigen::Vector3d(1, 1, 1.5)}};
+        h.edits[0].moved_exact[4] = {{R(1.), R(1.), R(1.5) + R(1.) / R(3.) * R(0x1p-60)}};
+        const auto g = history::VolumeHistory::from_bytes(h.to_bytes());
+        CHECK(same(g.edits[0].exact.at(0), h.edits[0].exact.at(0)));
+        CHECK(same(g.edits[0].moved_exact.at(4), h.edits[0].moved_exact.at(4)));
+    }
+    {
+        // version 3: low parts only (flag 8 as in version 4); no moved vertex here, whose tag
+        // differs
+        history::VolumeHistory h = make(P);
+        const Eigen::Vector3d lo(0x1p-58, 0, -0x1p-57);
+        h.edits[0].exact[0] = dd_point(P[0], lo);
+        std::vector<uint8_t> bytes = h.to_bytes();
+        const uint32_t v3 = 3;
+        std::memcpy(bytes.data() + 8, &v3, sizeof(v3));
+        const auto g = history::VolumeHistory::from_bytes(bytes);
+        CHECK(same(g.edits[0].exact.at(0), h.edits[0].exact.at(0)));
+        // a rational (flag 16) in a version 3 file is damaged
+        history::VolumeHistory q = make(P);
+        q.edits[0].exact[0] = {{R(1.) / R(3.), R(0.25), R(0.25)}};
+        std::vector<uint8_t> b16 = q.to_bytes();
+        std::memcpy(b16.data() + 8, &v3, sizeof(v3));
+        CHECK_THROWS_AS(history::VolumeHistory::from_bytes(b16), std::runtime_error);
+    }
+    {
+        // rounding: a third in a well-shaped tet goes to 106 bits; a vertex an exact distance of
+        // 2^-120 off the plane of three others, where 106 bits would make the tet flat, keeps its
+        // rational
+        history::VolumeHistory h = make(P);
+        const R third = R(1.) / R(3.);
+        h.edits[0].exact[0] = {{R(0.25) + third * R(0x1p-55), R(0.25), R(0.25)}};
+        // vertex 4 near the plane x + y + z = 1 of vertices 1, 2, 3, on the side it is on
+        std::vector<Eigen::Vector3d> Q = P;
+        Q[4] = Eigen::Vector3d(1. / 3, 1. / 3, 1. / 3);
+        h.edits[0].positions = Q;
+        const R t3 = R(1.) / R(3.);
+        h.edits[0].exact[4] = {{t3, t3, t3 + R(0x1p-120)}};
+        const size_t kept = history::round_exact_to_dd(h);
+        CHECK(kept == 1);
+        REQUIRE(h.edits[0].exact.count(0));
+        // vertex 0 now 106 bits: a low part in the file
+        const auto& x0 = h.edits[0].exact.at(0);
+        CHECK((x0[0] - R(0.25)).get_sign() > 0);
+        CHECK(same(h.edits[0].exact.at(4), {{t3, t3, t3 + R(0x1p-120)}}));
+        const auto g = history::VolumeHistory::from_bytes(h.to_bytes());
+        CHECK(same(g.edits[0].exact.at(0), x0));
+        CHECK(same(g.edits[0].exact.at(4), h.edits[0].exact.at(4)));
+    }
+}
+
 TEST_CASE("volume-history-bytes", "[volume_map]")
 {
     // A volume history in memory is the bytes of its file, as a surface history is: what the

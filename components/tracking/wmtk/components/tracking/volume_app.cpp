@@ -71,6 +71,13 @@ void log_stats(const VolumeMap& map)
         for (const auto& [why, n] : s.atlas_refusals) logger().info("  atlas refused {}: {}", n, why);
     }
     for (const auto& [why, n] : s.failures) logger().warn("  {} operation(s): {}", n, why);
+    if (s.dd_steps + s.exact_steps + s.exact_locates > 0) {
+        logger().info(
+            "steps past doubles: {} in double-doubles, {} exactly; locations only exact: {}",
+            s.dd_steps,
+            s.exact_steps,
+            s.exact_locates);
+    }
     logger().info("operation maps kept for later calls: {}, {:.1f} MB", s.kept, s.kept_bytes / 1e6);
     if (s.surface_not_kept > 0) {
         logger().warn(
@@ -105,6 +112,12 @@ double percentile(std::vector<double> x, const double p)
 VolumeMapOptions volume_map_options(const nlohmann::json& json_params)
 {
     VolumeMapOptions o;
+    // certify (default true): map every point back and store with further terms one that does
+    // not return to source_accuracy of the diagonal
+    if (json_params.contains("certify")) o.certify = json_params["certify"].get<bool>();
+    if (json_params.contains("source_accuracy")) {
+        o.source_accuracy = json_params["source_accuracy"].get<double>();
+    }
     if (!json_params.contains("collapse_atlas")) return o;
     const std::string a = json_params["collapse_atlas"];
     if (a == "never") {

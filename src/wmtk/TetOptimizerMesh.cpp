@@ -1,5 +1,6 @@
 #include <wmtk/TetOptimizerMesh.h>
 #include <wmtk/history/TrackedRecorder.hpp>
+#include <wmtk/history/VolumeHistory.hpp>
 
 #include <wmtk/utils/AMIPS.h>
 #include <wmtk/utils/GeoUtils.h>
@@ -945,9 +946,19 @@ std::optional<std::vector<uint8_t>> TetOptimizerMesh::finish_volume_history(
     stop_volume_history();
     std::vector<uint8_t> bytes =
         m_recorded_volume->to_bytes(m_surface_edit_offset, *m_finished_surface, tag_names);
+    // vertices not rounded yet stored to 106 bits (a low part) wherever that keeps every tet
+    // they are in turned as it is; the rest as rationals
+    size_t kept_exact = 0;
+    {
+        history::VolumeHistory h = history::VolumeHistory::from_bytes(bytes);
+        kept_exact = history::round_exact_to_dd(h);
+        bytes = h.to_bytes();
+    }
     logger().info(
-        "volume history: {} operations that changed the tracked surface",
-        m_recorded_volume->size());
+        "volume history: {} operations that changed the tracked surface; {} positions kept exact "
+        "past 106 bits",
+        m_recorded_volume->size(),
+        kept_exact);
     m_recorded_volume.reset();
     return bytes;
 }

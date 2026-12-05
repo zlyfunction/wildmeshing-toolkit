@@ -12,6 +12,7 @@ set(SRC_FILES
 	segment_walk.cpp
 	CurveMap.hpp
 	CurveMap.cpp
+	dd.hpp
 	VolumeMap.hpp
 	VolumeMap.cpp
 	volume_complex.hpp

@@ -1,5 +1,6 @@
 #pragma once
 
+#include "dd.hpp"
 #include "volume_complex.hpp"
 
 #include <wmtk/utils/Rational.hpp>
@@ -168,6 +169,11 @@ locate_in(const Tets& T, const Positions& X, const Eigen::Vector3d& p, const Acc
     return out;
 }
 
+/// Where p (known to within its bounds) is with respect to the tet c: 1 if provably strictly
+/// inside (and then its coordinates in `l`, if given), -1 if provably outside (strictly out of a
+/// face's plane), 0 if the bounds cannot tell (or the tet is flat to them).
+int dd_where(const dd::Point& p, const std::array<dd::Point, 4>& c, std::array<dd::Bounded, 4>* l = nullptr);
+
 /**
  * @brief Tets embedded with every one the same way round, and a centre that sees every
  * boundary face from inside: a ray from it leaves the patch through one face, once.
@@ -255,6 +261,30 @@ public:
     locate_exact(const QPoint& y, std::optional<size_t> hint = std::nullopt) const;
     /// The index in tets() of a tet given by its vertices, any order.
     std::optional<size_t> index_of(const Tet& t) const;
+
+    // ---- in double-doubles, with proven error bounds: each answers only where its bounds
+    // decide every sign, and says no (false) otherwise, for the caller to compute exactly.
+
+    /// Vertex v's exact position as double-doubles (exactly its double where it is at it).
+    dd::Point dd_exact(Vid v) const;
+    /// Whether vertex v is exactly where it is in `o`, and whether the centres are the same
+    /// point: on the doubles where both are at them, else exactly.
+    bool same_position(Vid v, const StarPatch& o) const;
+    bool same_centre(const StarPatch& o) const;
+    /// The exact centre as double-doubles.
+    const dd::Point& dd_centre() const { return m_sdd; }
+    /// exit(QPoint) for x known to within its bounds: the face whose cone from the centre holds
+    /// x strictly inside, provably; x's exit coordinates in its sorted corners and t.
+    struct DDExit
+    {
+        size_t face;
+        std::array<dd::Bounded, 3> w;
+        dd::Bounded t;
+    };
+    std::optional<DDExit> exit_dd(const dd::Point& x) const;
+    /// locate_exact() for y known to within its bounds: the tet holding y strictly inside,
+    /// provably, and y's coordinates there.
+    std::optional<std::pair<size_t, std::array<dd::Bounded, 4>>> locate_dd(const dd::Point& y) const;
     /// About the memory it holds, in bytes.
     size_t bytes() const;
 
@@ -272,11 +302,14 @@ private:
     /// Per vertex, how far its exact position is from its double at most, per coordinate (0 at
     /// its double; empty without exact positions).
     std::vector<double> m_off;
+    /// Cached double-double exact positions for patches with vertices off doubles (empty otherwise).
+    std::vector<dd::Point> m_Pdd;
     std::vector<Tri> m_F, m_Fo;
     std::vector<std::pair<Tet, uint32_t>> m_index; // by sorted vertices, sorted
     double m_scale = 0;
     Eigen::Vector3d m_s = Eigen::Vector3d::Zero();
     QPoint m_sq;
+    dd::Point m_sdd;
     bool m_centre_double = true;
 };
 

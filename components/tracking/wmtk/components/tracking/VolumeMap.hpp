@@ -120,6 +120,12 @@ struct VolumeMapStats
     /// came from (VolumeMapOptions::certify), the most terms one took, and points that still
     /// did not come back to source_accuracy with the most terms allowed.
     size_t tailed = 0, most_terms = 0, uncertified = 0;
+    /// Steps of points carried past doubles (an operation's map applied to one point): taken
+    /// in double-doubles, where their bounds decide every sign, and exactly (GMP rationals).
+    size_t dd_steps = 0, exact_steps = 0;
+    /// Points carried as doubles located in an operation's tets only exactly: neither the
+    /// doubles' bound nor the double-doubles' could tell which tet holds them.
+    size_t exact_locates = 0;
     /// The operations' maps kept for later calls (VolumeMapOptions::cache_bytes), and about the
     /// bytes they take, now.
     size_t kept = 0, kept_bytes = 0;

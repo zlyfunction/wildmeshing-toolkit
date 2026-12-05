@@ -44,12 +44,18 @@ using FacePoint = std::pair<Tri, Eigen::Vector3d>;
 /// A point on a face exactly: the face and barycentric coordinates in that order.
 using QW = std::array<wmtk::Rational, 3>;
 using QFacePoint = std::pair<Tri, QW>;
+/// The same in double-doubles, each coordinate within its bound of the exact one.
+using DW = std::array<dd::Bounded, 3>;
+using DFacePoint = std::pair<Tri, DW>;
 /// A map of face points, in doubles and, where it has one (`q`), exactly: the cap map a pair
 /// takes points across its non-fixed faces by.
 struct CapFn
 {
     std::function<FacePoint(const Tri&, const Eigen::Vector3d&, bool forward)> d;
     std::function<QFacePoint(const Tri&, const QW&, bool forward)> q;
+    /// q() in double-doubles, where the bounds decide which piece the point is in and which
+    /// face its image is on; nothing otherwise (then q() maps it).
+    std::function<std::optional<DFacePoint>(const Tri&, const DW&, bool forward)> dd;
     /// The pieces of a face (convex polygons in its coordinates, covering it) on which `q` is
     /// affine; none: the whole face.
     std::function<std::vector<std::vector<QW>>(const Tri&, bool forward)> cells;
@@ -70,6 +76,8 @@ struct Rename
 {
     std::function<FacePoint(const Tri&, const Eigen::Vector3d&)> d;
     std::function<QFacePoint(const Tri&, const QW&)> q;
+    /// q() in double-doubles, where bounds decide any branch; nothing otherwise.
+    std::function<std::optional<DFacePoint>(const Tri&, const DW&)> dd;
     /// Where the renaming of a face is piecewise (a split face's coordinates going to the piece
     /// of the corner nearest the opposite): the positions in the face of the corners it chooses
     /// among, in the order it breaks ties by; empty where it is affine.
@@ -128,6 +136,9 @@ using Rat = wmtk::Rational;
 
 /// Barycentric coordinates exactly (summing to one).
 using QBary = std::array<Rat, 4>;
+inline bool dbg_off(const char* k) { const char* v = std::getenv("WMTK_DBG_OFF"); return v && std::strstr(v, k); } // DBG
+/// Barycentric coordinates in double-doubles, each within its bound of the exact one.
+using DBary = std::array<dd::Bounded, 4>;
 
 /// x rounded to `terms` doubles (a nonoverlapping expansion: the rounding, then the rounding of
 /// what is left, ...), as a rational: bounded in size, so a point carried through many
@@ -207,39 +218,76 @@ Rat exact_det(const ExactPoint& a, const ExactPoint& b, const ExactPoint& c, con
  */
 struct EditGeometry
 {
+    const history::VolumeEdit* e_src = nullptr;
     Positions X[2];
-    std::vector<ExactPoint> Xq[2];
+    /// Pointers into e_src->exact / e_src->moved_exact for vertices with exact positions (null
+    /// for vertices at their doubles). Valid for the lifetime of e_src.
+    std::vector<const ExactPoint*> exact_ptr[2];
+    /// The positions exactly. Built on demand by ensure_q() when lazy.
+    mutable std::vector<ExactPoint> Xq[2];
     bool exact = false;
+    mutable bool q_ready = true;
+    /// Locations locate() decided only exactly (neither doubles nor double-doubles could).
+    mutable size_t n_exact_locates = 0;
 
-    explicit EditGeometry(const history::VolumeEdit& e)
-        : exact(e.has_exact())
+    explicit EditGeometry(const history::VolumeEdit& e, const bool lazy = false)
+        : e_src(&e)
+        , exact(e.has_exact())
     {
         X[0] = e.positions;
         X[1] = e.positions_after();
+        const size_t nv = X[0].size();
+        for (int s = 0; s < 2; ++s) {
+            at_double[s].assign(nv, 1);
+            off_double[s].assign(nv, 0.);
+            exact_ptr[s].assign(nv, nullptr);
+        }
         if (exact) {
+            for (const auto& [v, q] : e.exact) {
+                exact_ptr[0][v] = &q;
+                exact_ptr[1][v] = &q;
+            }
+            for (const auto& [v, _] : e.moved) exact_ptr[1][v] = nullptr;
+            for (const auto& [v, q] : e.moved_exact) exact_ptr[1][v] = &q;
+            for (int s = 0; s < 2; ++s) {
+                for (size_t v = 0; v < nv; ++v) {
+                    const ExactPoint* qp = exact_ptr[s][v];
+                    if (!qp) continue;
+                    at_double[s][v] = X[s][v].allFinite() && *qp == to_q(X[s][v]);
+                    if (!at_double[s][v]) {
+                        double d = 0;
+                        for (int c = 0; c < 3; ++c) {
+                            const Rat diff = (*qp)[c] - Rat(X[s][v][c]);
+                            const double ed = std::abs(diff.to_double());
+                            d = std::max(d, ed + std::ldexp(ed, -50) + 1e-300); // rounded up
+                        }
+                        off_double[s][v] =
+                            X[s][v].allFinite() ? d : std::numeric_limits<double>::infinity();
+                    }
+                }
+            }
+        }
+        if (lazy) {
+            q_ready = false;
+        } else if (exact) {
             Xq[0] = e.exact_positions();
             Xq[1] = e.exact_positions_after();
         } else {
             Xq[0] = to_q(X[0]);
             Xq[1] = to_q(X[1]);
         }
-        for (int s = 0; s < 2; ++s) {
-            at_double[s].assign(X[s].size(), 1);
-            off_double[s].assign(X[s].size(), 0.);
-            if (!exact) continue;
-            for (size_t v = 0; v < X[s].size(); ++v) {
-                at_double[s][v] = X[s][v].allFinite() && Xq[s][v] == to_q(X[s][v]);
-                if (!at_double[s][v]) {
-                    double d = 0;
-                    for (int c = 0; c < 3; ++c) {
-                        const Rat e = Xq[s][v][c] - Rat(X[s][v][c]);
-                        const double ed = std::abs(e.to_double());
-                        d = std::max(d, ed + std::ldexp(ed, -50) + 1e-300); // rounded up
-                    }
-                    off_double[s][v] = X[s][v].allFinite() ? d : std::numeric_limits<double>::infinity();
-                }
-            }
+    }
+    void ensure_q() const
+    {
+        if (q_ready) return;
+        if (exact) {
+            Xq[0] = e_src->exact_positions();
+            Xq[1] = e_src->exact_positions_after();
+        } else {
+            Xq[0] = to_q(X[0]);
+            Xq[1] = to_q(X[1]);
         }
+        q_ready = true;
     }
     /// Whether a vertex's exact position is its double, and how far it is from it at most (0
     /// at its double), in each coordinate.
@@ -270,10 +318,37 @@ struct EditGeometry
         const Accept& accept,
         const ExactPoint* given = nullptr) const
     {
+        return locate(
+            side,
+            T,
+            p,
+            accept,
+            given != nullptr,
+            [given]() { return given; },
+            [&]() { return given ? dd::of(*given) : dd::of(p); });
+    }
+    /// The same, `pq` made by get() only where neither doubles nor double-doubles (of
+    /// get_dd(), pq within its bounds) can tell; has_given: there is one.
+    template <typename Accept, typename Get, typename GetDD>
+    std::optional<Location> locate(
+        const int side,
+        const Tets& T,
+        const Eigen::Vector3d& p,
+        const Accept& accept,
+        const bool has_given,
+        const Get& get,
+        const GetDD& get_dd) const
+    {
+        std::optional<dd::Point> pd_made;
         if (!p.allFinite()) return std::nullopt;
         const Positions& P = X[side];
-        const std::vector<ExactPoint>& Q = Xq[side];
-        const ExactPoint pq = given ? *given : ExactPoint{{Rat(p[0]), Rat(p[1]), Rat(p[2])}};
+        // p exactly, and the positions exactly, made only where the doubles cannot tell
+        std::optional<ExactPoint> pq_made;
+        const auto exact_p = [&]() -> const ExactPoint& {
+            if (has_given) return *get();
+            if (!pq_made) pq_made = ExactPoint{{Rat(p[0]), Rat(p[1]), Rat(p[2])}};
+            return *pq_made;
+        };
         for (size_t k = 0; k < T.size(); ++k) {
             if (!accept(k)) continue;
             const Tet& t = T[k];
@@ -290,7 +365,7 @@ struct EditGeometry
                 at_double[side][t[3]]) {
                 // doubles first, where they can tell; p is pq's rounding (or pq itself)
                 const double delta =
-                    given ? std::ldexp(p.cwiseAbs().maxCoeff(), -52) + 1e-300 : 0.;
+                    has_given ? std::ldexp(p.cwiseAbs().maxCoeff(), -52) + 1e-300 : 0.;
                 Eigen::Vector4d fb;
                 const int in = filtered(P, t, p, delta, fb);
                 if (in < 0) continue;
@@ -299,6 +374,25 @@ struct EditGeometry
                     return Location{k, fb, fb.minCoeff()};
                 }
             }
+            if (!dbg_off("k0loc")) { // DBG
+                // double-doubles next, on the exact corners: strictly in or provably out
+                if (!pd_made) pd_made = get_dd();
+                const std::array<dd::Point, 4> c = {
+                    {dd_at(side, t[0]), dd_at(side, t[1]), dd_at(side, t[2]), dd_at(side, t[3])}};
+                DBary l;
+                const int w = volume::dd_where(*pd_made, c, &l);
+                if (w < 0) continue;
+                if (w > 0) {
+                    Location L{k, Eigen::Vector4d::Zero(), 0};
+                    for (int i = 0; i < 4; ++i) L.b[i] = l[i].v.hi;
+                    L.min_coordinate = L.b.minCoeff();
+                    return L;
+                }
+            }
+            ++n_exact_locates;
+            ensure_q();
+            const std::vector<ExactPoint>& Q = Xq[side];
+            const ExactPoint& pq = exact_p();
             const Rat v = exact_det(Q[t[0]], Q[t[1]], Q[t[2]], Q[t[3]]);
             if (v.get_sign() == 0) continue;
             Location L{k, Eigen::Vector4d::Zero(), 0};
@@ -316,9 +410,34 @@ struct EditGeometry
         }
         // In none exactly. A point an operation before placed exactly is then out of these
         // tets. One given as doubles (a caller's, which may be another call's rounding just
-        // off the tets' faces): where the doubles find it.
-        if (given) return std::nullopt;
-        return locate_in(T, X[side], p, accept);
+        // off the tets' faces): where the doubles find it. On an exact-position edit, whose
+        // tets at the doubles may be slivers: the tet at the doubles holding it exactly, as
+        // locate_q() takes it; else the tet it is just out of only where its coordinates made
+        // non-negative move it by no more than its own rounding (half a unit in the last
+        // place of each of its doubles) and that of placing it -- next to a sliver, a point a
+        // rounding away from a face can have a coordinate of -0.8, and making that zero moved it
+        // across the sliver; such a point is out of the operation.
+        if (has_given) return std::nullopt;
+        if (!exact) return locate_in(T, X[side], p, accept);
+        if (const auto l = locate_at_doubles(side, T, exact_p(), accept)) {
+            Eigen::Vector4d b;
+            for (int c = 0; c < 4; ++c) b[c] = l->second[c].to_double();
+            return Location{l->first, b, b.minCoeff()};
+        }
+        const auto l = locate_in(T, X[side], p, accept);
+        if (!l) return l;
+        const Tet& t = T[l->tet];
+        Eigen::Vector3d y = Eigen::Vector3d::Zero();
+        double M = p.cwiseAbs().maxCoeff();
+        for (int c = 0; c < 4; ++c) {
+            y += l->b[c] * X[side][t[c]];
+            M = std::max(M, X[side][t[c]].cwiseAbs().maxCoeff());
+        }
+        // |p - y| exact to within the rounding of y (four products and sums, each coordinate)
+        // and of the norm; p stands for any point within half an ulp of each coordinate
+        const double bound = std::sqrt(3.) * (std::ldexp(p.cwiseAbs().maxCoeff(), -53) + 8 * dd::kU * M);
+        if (!((y - p).norm() <= dd::up(bound))) return std::nullopt;
+        return l;
     }
     /// The tet of T (side) holding pq exactly, and pq's exact coordinates there; nothing if none.
     /// With `slack` > 0, if no accepted tet holds pq exactly but one of another region does (pq
@@ -334,6 +453,7 @@ struct EditGeometry
         const Accept& accept,
         const double slack = 0) const
     {
+        ensure_q();
         if (auto l = locate_q_strict(side, T, pq, accept)) return l;
         if (!(slack > 0)) return std::nullopt;
         // Only across a face between regions: pq in a tet of the operation of another region.
@@ -434,6 +554,7 @@ struct EditGeometry
     std::optional<std::pair<size_t, QBary>>
     locate_q_strict(const int side, const Tets& T, const ExactPoint& pq, const Accept& accept) const
     {
+        ensure_q();
         const Positions& P = X[side];
         const std::vector<ExactPoint>& Q = Xq[side];
         const Eigen::Vector3d p = to_d(pq);
@@ -468,14 +589,81 @@ struct EditGeometry
         }
         return std::nullopt;
     }
+    /// A vertex's exact position as double-doubles (its double where it is at it), once.
+    const dd::Point& dd_at(const int side, const Vid v) const
+    {
+        auto& cache = dd_pos[side];
+        if (cache.size() != X[side].size()) {
+            cache.assign(X[side].size(), dd::Point{});
+            dd_done[side].assign(X[side].size(), 0);
+        }
+        if (!dd_done[side][v]) {
+            cache[v] = at_double[side][v] ? dd::of(X[side][v]) : dd::of(*exact_ptr[side][v]);
+            dd_done[side][v] = 1;
+        }
+        return cache[v];
+    }
+    mutable std::vector<dd::Point> dd_pos[2];
+    mutable std::vector<char> dd_done[2];
+
+    /// locate_q() in double-doubles, for p known to within its bounds: 1 and the tet (an
+    /// accepted one) holding p provably strictly inside, with p's coordinates there; -1 if p is
+    /// provably strictly out of every tet of T; 0 if the bounds cannot tell, or p is inside a
+    /// tet `accept` does not take (then locate_q() decides, exactly, with its slack).
+    template <typename Accept>
+    int locate_dd(
+        const int side,
+        const Tets& T,
+        const dd::Point& p,
+        const Accept& accept,
+        std::pair<size_t, DBary>& out) const
+    {
+        const Positions& P = X[side];
+        Eigen::Vector3d plo, phi;
+        for (int d = 0; d < 3; ++d) {
+            plo[d] = p[d].lower();
+            phi[d] = p[d].upper();
+        }
+        for (size_t k = 0; k < T.size(); ++k) {
+            const Tet& t = T[k];
+            Eigen::Vector3d lo = P[t[0]], hi = lo;
+            double ev = 0;
+            for (int c = 0; c < 4; ++c) {
+                lo = lo.cwiseMin(P[t[c]]);
+                hi = hi.cwiseMax(P[t[c]]);
+                ev = std::max(ev, off_double[side][t[c]]);
+            }
+            // the exact tet's box is within ev of the doubles', padded outwards against rounding
+            const Eigen::Vector3d pad(
+                dd::up(ev + 2 * dd::kU * std::max(std::abs(lo[0]), std::abs(hi[0]))),
+                dd::up(ev + 2 * dd::kU * std::max(std::abs(lo[1]), std::abs(hi[1]))),
+                dd::up(ev + 2 * dd::kU * std::max(std::abs(lo[2]), std::abs(hi[2]))));
+            if (((phi.array() < lo.array() - pad.array()) ||
+                 (plo.array() > hi.array() + pad.array()))
+                    .any()) {
+                continue;
+            }
+            const std::array<dd::Point, 4> c = {
+                {dd_at(side, t[0]), dd_at(side, t[1]), dd_at(side, t[2]), dd_at(side, t[3])}};
+            DBary l;
+            const int w = volume::dd_where(p, c, &l);
+            if (w < 0) continue;
+            if (w == 0 || !accept(k)) return 0;
+            out = {k, l};
+            return 1;
+        }
+        return -1;
+    }
     ExactPoint place_q(const int side, const Tet& t, const QBary& b) const
     {
+        ensure_q();
         std::array<const QPoint*, 4> c = {{&Xq[side][t[0]], &Xq[side][t[1]], &Xq[side][t[2]], &Xq[side][t[3]]}};
         return q_combine(b, c);
     }
     /// The point of tet t (side) with coordinates b, exactly (where the positions are exact).
     ExactPoint place_exact(const int side, const Tet& t, const Eigen::Vector4d& b) const
     {
+        ensure_q();
         std::array<Rat, 4> w;
         Rat sum(0.);
         for (int c = 0; c < 4; ++c) {
@@ -497,6 +685,7 @@ struct EditGeometry
             for (int c = 0; c < 4; ++c) y += b[c] * X[side][t[c]];
             return y;
         }
+        ensure_q();
         std::array<Rat, 4> w;
         Rat sum(0.);
         for (int c = 0; c < 4; ++c) {
@@ -515,11 +704,10 @@ struct EditGeometry
     /// Whether v is at the same place before and after.
     bool stays(const Vid v) const
     {
-        if (!exact) return X[0][v] == X[1][v];
-        for (int d = 0; d < 3; ++d) {
-            if (!(Xq[0][v][d] == Xq[1][v][d])) return false;
-        }
-        return true;
+        if (!exact || (at_double[0][v] && at_double[1][v])) return X[0][v] == X[1][v];
+        if (at_double[0][v] != at_double[1][v]) return false;
+        if (exact_ptr[0][v] == exact_ptr[1][v]) return true;
+        return *exact_ptr[0][v] == *exact_ptr[1][v];
     }
     /// Whether a tet of T (side) is flat, or turned the other way round from the others.
     bool overlap(const int side, const Tets& T) const
@@ -951,6 +1139,16 @@ struct VolumeMap::OpMap
             b = bary_q(d);
             round_bary(b, terms);
         }
+        /// map_q() in double-doubles, for coordinates known to within their bounds (summing
+        /// to 1 exactly): false where the bounds cannot decide a step (nothing changed), for
+        /// the caller to map the point exactly. By default never.
+        virtual bool map_dd(Tet& t, DBary& b, const bool forward) const
+        {
+            (void)t;
+            (void)b;
+            (void)forward;
+            return false;
+        }
         /// For surfaces: pieces in tets this pair has, cut into the pieces on which it is affine
         /// and mapped -- each a convex polygon in a tet of its other side, its vertices mapped by
         /// the exact point map (map_q), so the pieces and the points agree. A vertex keeps its id
@@ -1007,6 +1205,43 @@ struct VolumeMap::OpMap
         return apply_with(t, forward, used, [&](const Pair& p, Tet& tt, const bool f) {
             p.map_q(tt, b, f, terms);
         });
+    }
+    /// apply() in double-doubles (Pair::map_dd): 1 if a pair mapped the point, 0 if none did,
+    /// -1 if one could not decide a step (t and b then as they were: map the point exactly).
+    int apply_dd(Tet& t, DBary& b, const bool forward) const
+    {
+        const Tet t0 = t;
+        const DBary b0 = b;
+        bool mapped = false;
+        const auto undo = [&]() {
+            t = t0;
+            b = b0;
+            return -1;
+        };
+        if (!forward) {
+            for (Vid& v : t) {
+                if (const auto it = rename.find(v); it != rename.end()) v = it->second;
+            }
+            for (auto p = pairs.rbegin(); p != pairs.rend(); ++p) {
+                if ((*p)->has(t, false)) {
+                    if (!(*p)->map_dd(t, b, false)) return undo();
+                    mapped = true;
+                }
+            }
+            return mapped ? 1 : 0;
+        }
+        for (const auto& p : pairs) {
+            if (p->has(t, true)) {
+                if (!p->map_dd(t, b, true)) return undo();
+                mapped = true;
+            }
+        }
+        for (Vid& v : t) {
+            for (const auto& [real, name] : rename) {
+                if (v == name) v = real;
+            }
+        }
+        return mapped ? 1 : 0;
     }
     template <typename Step>
     bool apply_with(Tet& t, const bool forward, std::vector<const Pair*>* used, const Step& step)
@@ -1095,6 +1330,39 @@ struct RadialPair : Pair
                 }
             }
         }
+        // Double-double middle tier before GMP: handles thin/unrounded pairs without rationals
+        // whenever the output coordinates are proven accurate to within 1 double ulp.
+        {
+            DBary db;
+            dd::Bounded sum(0.);
+            bool valid = true;
+            for (int k = 0; k < 4; ++k) {
+                if (!std::isfinite(b[k])) valid = false;
+                db[k] = dd::Bounded(std::max(b[k], 0.));
+                sum = sum + db[k];
+            }
+            if (valid && sum.sign() > 0) {
+                bool norm_ok = true;
+                for (int k = 0; k < 4; ++k) {
+                    if (!dd::divide(db[k], sum, db[k])) {
+                        norm_ok = false;
+                        break;
+                    }
+                }
+                Tet td = t;
+                if (norm_ok && map_dd(td, db, forward)) {
+                    double max_err = 0;
+                    for (int k = 0; k < 4; ++k) max_err = std::max(max_err, db[k].e);
+                    if (max_err <= 0x1p-52) {
+                        t = td;
+                        for (int k = 0; k < 4; ++k) b[k] = std::max(0., db[k].v.hi);
+                        const double bs = b.sum();
+                        if (bs > 0) b /= bs;
+                        return;
+                    }
+                }
+            }
+        }
         map_exact(S1, S2, tt, t, b, forward);
     }
     void map_exact(
@@ -1143,6 +1411,47 @@ struct RadialPair : Pair
         }
         exact_core(S1, S2, tt, t, b, forward);
         round_bary(b, terms);
+    }
+    bool map_dd(Tet& t, DBary& b, const bool forward) const override
+    {
+        const StarPatch& S1 = forward ? *Sb : *Sa;
+        const StarPatch& S2 = forward ? *Sa : *Sb;
+        const Tet& tt = S1.tets()[*S1.index_of(t)];
+        // the point, from the first corner (its coordinates sum to 1 exactly)
+        std::array<dd::Point, 4> c;
+        for (int k = 0; k < 4; ++k) c[k] = S1.dd_exact(tt[k]);
+        dd::Point X = c[0];
+        for (int k = 1; k < 4; ++k) X = X + b[index_in(t, tt[k])] * (c[k] - c[0]);
+        const auto ex = S1.exit_dd(X);
+        if (!ex) return false;
+        const Tri& f = S1.faces()[ex->face];
+        const bool is_fixed = fixed.count(f) > 0;
+        std::optional<DFacePoint> across;
+        if (!is_fixed) {
+            // across the cap, by its map in double-doubles where it has one
+            if (cap.dd) across = cap.dd(f, ex->w, forward);
+            if (!across) return false;
+        }
+        if (is_fixed && S1.same_centre(S2) && S2.index_of(tt).has_value() &&
+            S1.same_position(f[0], S2) && S1.same_position(f[1], S2) && S1.same_position(f[2], S2) &&
+            S1.same_position(tt[0], S2) && S1.same_position(tt[1], S2) &&
+            S1.same_position(tt[2], S2) && S1.same_position(tt[3], S2)) {
+            // the identity on the cone over a face that stays, from a centre that stays
+            return true;
+        }
+        // the exit point on the same face after with the same coordinates, or across the cap;
+        // as far in
+        const Tri& g = is_fixed ? f : across->first;
+        const DW& wg = is_fixed ? ex->w : across->second;
+        const dd::Point g0 = S2.dd_exact(g[0]);
+        const dd::Point q = g0 + wg[1] * (S2.dd_exact(g[1]) - g0) + wg[2] * (S2.dd_exact(g[2]) - g0);
+        const dd::Point& s2 = S2.dd_centre();
+        const dd::Point Y = s2 + ex->t * (q - s2);
+        const auto loc = S2.locate_dd(Y);
+        if (!loc) return false;
+        t = S2.tets()[loc->first];
+        b = loc->second;
+        return true;
     }
     /// X (in S1's space, in the patch) through the radial map, exactly: its image in S2's space.
     QPoint image_of(const StarPatch& S1, const StarPatch& S2, const QPoint& X, const bool forward) const
@@ -1628,6 +1937,58 @@ struct SplitPair : Pair
         }
         pieces = std::move(out);
     }
+    bool map_dd(Tet& t, DBary& b, const bool forward) const override
+    {
+        // as map_q(), in double-doubles; the smallest of the common corners' coordinates only
+        // where the bounds tell it
+        std::map<Vid, dd::Bounded> lam;
+        for (int k = 0; k < 4; ++k) lam[t[k]] = b[k];
+        const auto in_common = [this](Vid v) {
+            return std::find(common.begin(), common.end(), v) != common.end();
+        };
+        std::map<Vid, dd::Bounded> nb;
+        Tet nt;
+        const dd::Bounded n_common(double(common.size()));
+        if (forward) {
+            Vid lo = common[0];
+            for (const Vid v : common) {
+                if (v == lo) continue;
+                const int s = (lam[v] - lam[lo]).sign();
+                if (s == 0) return false; // a tie or too close to tell
+                if (s < 0) lo = v;
+            }
+            nt = t;
+            std::replace(nt.begin(), nt.end(), lo, m);
+            for (const Vid v : t) {
+                if (v != lo) nb[v] = in_common(v) ? lam[v] - lam[lo] : lam[v];
+            }
+            nb[m] = n_common * lam[lo];
+            const auto it = split.find(sorted(nt));
+            if (it == split.end()) return false;
+            nt = it->second;
+        } else {
+            dd::Bounded share;
+            if (!dd::divide(lam[m], n_common, share)) return false;
+            std::set<Vid> want;
+            for (const Vid v : t) {
+                if (v != m) want.insert(v);
+            }
+            for (const Vid v : common) want.insert(v);
+            const auto it = std::find_if(removed.begin(), removed.end(), [&](const auto& kv) {
+                return std::set<Vid>(kv.first.begin(), kv.first.end()) == want;
+            });
+            if (it == removed.end()) return false;
+            nt = it->second;
+            for (const Vid v : nt) {
+                dd::Bounded x = lam.count(v) ? lam[v] : dd::Bounded(0.);
+                if (in_common(v)) x = x + share;
+                nb[v] = x;
+            }
+        }
+        for (int k = 0; k < 4; ++k) b[k] = nb[nt[k]];
+        t = nt;
+        return true;
+    }
     void map_q(Tet& t, QBary& b, const bool forward, const size_t terms) const override
     {
         // as map(), in rationals: it only moves shares of coordinates around, exactly
@@ -1891,6 +2252,7 @@ struct CellIndex
     std::vector<const SurfaceMap::Cell*> cells;
     std::map<uint64_t, std::vector<std::pair<size_t, size_t>>> index[2];
     std::vector<std::vector<std::array<QW, 3>>> sub_q[2];
+    std::vector<std::vector<std::array<DW, 3>>> sub_dd[2];
 
     explicit CellIndex(
         std::vector<const SurfaceMap::Cell*> cs,
@@ -1899,6 +2261,7 @@ struct CellIndex
     {
         for (int side = 0; side < 2; ++side) {
             sub_q[side].resize(cells.size());
+            sub_dd[side].resize(cells.size());
             std::map<std::pair<Vid, Vid>, std::vector<std::pair<double, std::pair<Rat, Rat>>>>
                 edge_splits;
             const auto* f_list =
@@ -1906,6 +2269,7 @@ struct CellIndex
             for (size_t c = 0; c < cells.size(); ++c) {
                 const auto& fs = side == 0 ? cells[c]->before : cells[c]->after;
                 sub_q[side][c].resize(fs.size());
+                sub_dd[side][c].resize(fs.size());
                 for (size_t p = 0; p < fs.size(); ++p) {
                     index[side][fs[p].fid].emplace_back(c, p);
                     const auto* tr =
@@ -1942,6 +2306,7 @@ struct CellIndex
                                 }
                             }
                         }
+                        sub_dd[side][c][p][k] = {{dd::of(q[0]), dd::of(q[1]), dd::of(q[2])}};
                         sub_q[side][c][p][k] = std::move(q);
                     }
                 }
@@ -1950,8 +2315,12 @@ struct CellIndex
     }
     size_t bytes() const
     {
+        size_t dd_faces = 0;
+        for (int side = 0; side < 2; ++side) {
+            for (const auto& v : sub_dd[side]) dd_faces += v.capacity();
+        }
         return sizeof(*this) + cells.capacity() * sizeof(cells[0]) +
-               (index[0].size() + index[1].size()) * 80;
+               (index[0].size() + index[1].size()) * 80 + dd_faces * sizeof(std::array<DW, 3>);
     }
     std::set<uint64_t> fids(const int side) const
     {
@@ -2077,6 +2446,86 @@ struct CellIndex
         }
         if (!out) return {fid, bs};
         return *out;
+    }
+    /// map_q() in double-doubles: the piece holding the point provably strictly inside, and the
+    /// face after holding its image provably strictly inside; nothing if the bounds cannot tell.
+    std::optional<std::pair<uint64_t, DW>> map_dd(const uint64_t fid, const DW& bs, const bool forward) const
+    {
+        using B = dd::Bounded;
+        const int src = forward ? 0 : 1;
+        const auto it = index[src].find(fid);
+        if (it == index[src].end()) return std::make_pair(fid, bs);
+        const auto det3 = [](const std::array<std::array<B, 3>, 3>& c) {
+            return c[0][0] * (c[1][1] * c[2][2] - c[1][2] * c[2][1]) -
+                   c[1][0] * (c[0][1] * c[2][2] - c[0][2] * c[2][1]) +
+                   c[2][0] * (c[0][1] * c[1][2] - c[0][2] * c[1][1]);
+        };
+        std::optional<size_t> cell;
+        std::array<B, 2> q;
+        for (const auto& [c, p] : it->second) {
+            const SurfaceMap::Face& piece = forward ? cells[c]->before[p] : cells[c]->after[p];
+            const std::array<DW, 3>& S = sub_dd[src][c][p];
+            const B D = det3(S);
+            const int sd = D.sign();
+            if (sd == 0) return std::nullopt;
+            std::array<B, 3> lam;
+            bool out = false, sure = true;
+            for (int k = 0; k < 3 && !out; ++k) {
+                std::array<std::array<B, 3>, 3> Sk = S;
+                Sk[k] = bs;
+                lam[k] = det3(Sk);
+                const int sk = lam[k].sign();
+                if (sk == -sd) out = true;
+                if (sk != sd) sure = false;
+            }
+            if (out) continue;
+            if (!sure) return std::nullopt;
+            // homogeneous, as map_q(): the coordinates scaled to sum to one
+            const B sum = lam[0] + lam[1] + lam[2];
+            std::array<B, 3> l;
+            for (int k = 0; k < 3; ++k) {
+                if (!dd::divide(lam[k], sum, l[k])) return std::nullopt;
+            }
+            q = {{B(0.), B(0.)}};
+            for (int k = 0; k < 3; ++k) {
+                for (int d = 0; d < 2; ++d) q[d] = q[d] + l[k] * B(piece.uv[k][d]);
+            }
+            cell = c;
+            break;
+        }
+        if (!cell) return std::nullopt;
+        const int dst_side = 1 - src;
+        const auto& dst = forward ? cells[*cell]->after : cells[*cell]->before;
+        for (size_t gi = 0; gi < dst.size(); ++gi) {
+            const SurfaceMap::Face& g = dst[gi];
+            const B ax(g.uv[0][0]), ay(g.uv[0][1]);
+            const B e1x = B(g.uv[1][0]) - ax, e1y = B(g.uv[1][1]) - ay;
+            const B e2x = B(g.uv[2][0]) - ax, e2y = B(g.uv[2][1]) - ay;
+            const B D = e1x * e2y - e1y * e2x;
+            const int sd = D.sign();
+            if (sd == 0) return std::nullopt;
+            const B rx = q[0] - ax, ry = q[1] - ay;
+            const B n1 = rx * e2y - ry * e2x, n2 = e1x * ry - e1y * rx;
+            const B n0 = D - n1 - n2;
+            const std::array<int, 3> sg = {{n0.sign(), n1.sign(), n2.sign()}};
+            if (sg[0] == -sd || sg[1] == -sd || sg[2] == -sd) continue;
+            if (sg[0] != sd || sg[1] != sd || sg[2] != sd) return std::nullopt;
+            std::array<B, 3> l;
+            if (!dd::divide(n0, D, l[0]) || !dd::divide(n1, D, l[1]) || !dd::divide(n2, D, l[2])) {
+                return std::nullopt;
+            }
+            std::array<B, 3> w = {{B(0.), B(0.), B(0.)}};
+            for (int k = 0; k < 3; ++k) {
+                const DW& gk = sub_dd[dst_side][*cell][gi][k];
+                for (int d = 0; d < 3; ++d) w[d] = w[d] + l[k] * gk[d];
+            }
+            const B sum = w[0] + w[1] + w[2];
+            for (auto& x : w) {
+                if (!dd::divide(x, sum, x)) return std::nullopt;
+            }
+            return std::make_pair(g.fid, w);
+        }
+        return std::nullopt;
     }
 };
 
@@ -2337,6 +2786,38 @@ private:
             QW w2;
             for (int k = 0; k < 3; ++k) w2[index_in(g2, stored2[k])] = b2[k];
             return rename_q(from_r, g2, w2);
+        };
+        out.dd = [=](const Tri& face, const DW& w, const bool forward) -> std::optional<DFacePoint> {
+            if (barycentric) return DFacePoint{face, w};
+            const Rename& to_r = forward ? to_real_b : to_real_a;
+            const Rename& from_r = forward ? from_real_a : from_real_b;
+            Tri g = face;
+            DW wg = w;
+            if (to_r) {
+                if (!to_r.dd) return std::nullopt;
+                const auto tr = to_r.dd(face, w);
+                if (!tr) return std::nullopt;
+                g = tr->first;
+                wg = tr->second;
+            }
+            const auto& src = forward ? F->before : F->after;
+            const auto& dst = forward ? F->after : F->before;
+            const auto* it = VolumeMap::Faces::find(src, g);
+            if (!it) return std::nullopt;
+            DW bs;
+            for (int k = 0; k < 3; ++k) bs[k] = wg[index_in(g, it->stored[k])];
+            const auto r = cells->map_dd(it->fid, bs, forward);
+            if (!r) return std::nullopt;
+            const auto* jt = VolumeMap::Faces::by_fid(dst, r->first);
+            if (!jt) return std::nullopt;
+            const Tri g2 = jt->face;
+            DW w2;
+            for (int k = 0; k < 3; ++k) w2[index_in(g2, jt->stored[k])] = r->second[k];
+            if (from_r) {
+                if (!from_r.dd) return std::nullopt;
+                return from_r.dd(g2, w2);
+            }
+            return DFacePoint{g2, w2};
         };
         // The cells on which out.q is affine, in the face's coordinates: the pieces of the face
         // the surface map's cells hold, each cut by the faces after it maps onto, and by the
@@ -3156,6 +3637,14 @@ private:
                 for (int k = 0; k < 3; ++k) ws[index_in(gs, g[k])] = w[k];
                 return {gs, ws};
             };
+            r.dd = [from, to](const Tri& f, const DW& w) -> std::optional<DFacePoint> {
+                Tri g = f;
+                std::replace(g.begin(), g.end(), from, to);
+                const Tri gs = sorted(g);
+                DW ws;
+                for (int k = 0; k < 3; ++k) ws[index_in(gs, g[k])] = w[k];
+                return DFacePoint{gs, ws};
+            };
             return r;
         };
         const CapFn cap = cell_cap(nullptr, nullptr, rename_to(i, j), rename_to(j, i));
@@ -3473,6 +3962,57 @@ private:
             nb[m] = Rat(double(cin.size())) * lam[lo];
             return {f, QW{{nb[f[0]], nb[f[1]], nb[f[2]]}}};
         };
+        to_real_b.dd = [=](const Tri& f, const DW& w) -> std::optional<DFacePoint> {
+            if (!contains(f, m)) return DFacePoint{f, w};
+            const auto it = sub_of.find(f);
+            if (it == sub_of.end()) return std::nullopt;
+            const Tri g = it->second;
+            DW out = {{dd::Bounded(0.), dd::Bounded(0.), dd::Bounded(0.)}};
+            int n_in = 0;
+            for (const Vid x : cv) n_in += contains(g, x);
+            const dd::Bounded nd{double(n_in)};
+            for (int k = 0; k < 3; ++k) {
+                if (f[k] == m) {
+                    dd::Bounded share;
+                    if (!dd::divide(w[k], nd, share)) return std::nullopt;
+                    for (const Vid u : cv) {
+                        if (contains(g, u)) out[index_in(g, u)] = out[index_in(g, u)] + share;
+                    }
+                } else {
+                    out[index_in(g, f[k])] = out[index_in(g, f[k])] + w[k];
+                }
+            }
+            return DFacePoint{g, out};
+        };
+        from_real_b.dd = [=](const Tri& g, const DW& w) -> std::optional<DFacePoint> {
+            bool split = false;
+            for (const auto& [piece, parent] : sub_of) split = split || parent == g;
+            if (!split) return DFacePoint{g, w};
+            std::map<Vid, dd::Bounded> lam;
+            for (int k = 0; k < 3; ++k) lam[g[k]] = w[k];
+            std::vector<Vid> cin;
+            for (const Vid u : cv) {
+                if (contains(g, u)) cin.push_back(u);
+            }
+            Vid lo = cin[0];
+            for (const Vid u : cin) {
+                if (u == lo) continue;
+                const int s = (lam[u] - lam[lo]).sign();
+                if (s == 0) return std::nullopt;
+                if (s < 0) lo = u;
+            }
+            Tri f = g;
+            std::replace(f.begin(), f.end(), lo, m);
+            f = sorted(f);
+            std::map<Vid, dd::Bounded> nb;
+            for (const Vid v : g) {
+                if (v == lo) continue;
+                const bool in = std::find(cin.begin(), cin.end(), v) != cin.end();
+                nb[v] = in ? lam[v] - lam[lo] : lam[v];
+            }
+            nb[m] = dd::Bounded(double(cin.size())) * lam[lo];
+            return DFacePoint{f, DW{{nb[f[0]], nb[f[1]], nb[f[2]]}}};
+        };
         // from_real_b chooses, on a split face, the piece of the corner whose coordinate is
         // least, among those of the split simplex in the face, ties to the first in cv's order
         from_real_b.chooses = [=](const Tri& g) -> std::vector<int> {
@@ -3526,6 +4066,9 @@ void add(VolumeMapStats& to, const VolumeMapStats& from)
     to.inverted_ops += from.inverted_ops;
     to.region_changed += from.region_changed;
     to.through_failed += from.through_failed;
+    to.dd_steps += from.dd_steps;
+    to.exact_steps += from.exact_steps;
+    to.exact_locates += from.exact_locates;
 }
 
 /// The volume history's surface ids are the recorder's; the saved surface history may number
@@ -4102,13 +4645,21 @@ std::vector<VolumePoint> VolumeMap::map(std::vector<VolumePoint> pts, const bool
         (m_options.certify && m_options.source_accuracy < 0x1p-51) ? size_t(1) : size_t(0);
     std::vector<size_t> level(pts.size(), 0);
     std::vector<size_t> as_first(pts.size(), 0);
+    // Certified, every pass -- the first and the map back that checks it -- is carried at two
+    // doubles at least: the check then proves the map that to_input() will evaluate, not a
+    // double-precision one whose rounding may cross a sliver the other does not.
+    const auto carried = [&](const size_t L) {
+        static const bool k0_dbg = std::getenv("WMTK_DBG_K0") != nullptr; // DBG
+        return (m_options.certify && !k0_dbg) ? std::max(size_t(2), K(L)) : K(L); // DBG
+    };
     for (size_t n = 0; n < pts.size(); ++n) {
+        static const bool lvl_dbg = std::getenv("WMTK_DBG_LEVELREV") != nullptr; // DBG
         level[n] = m_options.certify
-                       ? (pts[n].tail.empty()
-                              ? min_level
-                              : std::max(min_level, std::min(pts[n].tail.size(), size_t(2))))
+                       ? (pts[n].tail.empty() ? min_level
+                          : lvl_dbg ? std::max(min_level, std::min(pts[n].tail.size(), size_t(2))) // DBG
+                                    : std::max(min_level, size_t(1)))
                        : pts[n].tail.size();
-        as_first[n] = K(level[n]);
+        as_first[n] = carried(level[n]);
     }
     std::vector<std::optional<ExactPoint>> fin;
     std::vector<VolumePoint> out = map_once(pts, forward, fin, true, m_options.certify ? &as_first : nullptr);
@@ -4132,7 +4683,7 @@ std::vector<VolumePoint> VolumeMap::map(std::vector<VolumePoint> pts, const bool
         std::vector<size_t> prec;
         for (const size_t n : pending) {
             q.push_back(out[n]);
-            prec.push_back(K(level[n]));
+            prec.push_back(carried(level[n]));
         }
         std::vector<std::optional<ExactPoint>> back_exact;
         const std::vector<VolumePoint> back = map_once(q, !forward, back_exact, false, &prec);
@@ -4235,6 +4786,16 @@ std::vector<VolumePoint> VolumeMap::map_once(
     // vertices not rounded yet can be 1e-17 of a regular one thick), which a rounded point may
     // be out of; between operations without exact positions it is its rounding.
     std::vector<std::optional<history::ExactPoint>> exact_at(pts.size());
+    // The same, for a point a double-double step placed in a tet whose corners are at their
+    // doubles: its coordinates as exact sums of doubles (dd::Expansion), so the next step needs
+    // no rationals; exact_at is then not set, until a step needs it (materialize()).
+    std::vector<std::optional<std::array<dd::Expansion, 3>>> exp_at(pts.size());
+    const auto materialize = [&](const size_t n) {
+        if (!exp_at[n]) return;
+        exact_at[n] = ExactPoint{{dd::rational((*exp_at[n])[0]), dd::rational((*exp_at[n])[1]),
+                                  dd::rational((*exp_at[n])[2])}};
+        exp_at[n].reset();
+    };
     std::vector<char> moved(pts.size(), 0);
     std::vector<uint32_t> fallback_reg(pts.size(), VolumePoint::kAnyRegion);
     // per point carried at K > 0 doubles: a bound on how far its last placement's rounding moved it
@@ -4277,7 +4838,7 @@ std::vector<VolumePoint> VolumeMap::map_once(
         const auto& e = m_volume.edits[k];
         std::vector<uint32_t> regions_after;
         const Tets tets_after = e.tets_after(&regions_after);
-        const EditGeometry geo(e);
+        const EditGeometry geo(e, true); // exact positions only where a step needs them
         const int s1 = forward ? 0 : 1, s2 = 1 - s1;
         const Tets& T1 = forward ? e.tets : tets_after;
         const std::vector<uint32_t>& R1 = forward ? e.regions : regions_after;
@@ -4287,6 +4848,164 @@ std::vector<VolumePoint> VolumeMap::map_once(
         for (size_t t = 0; t < T2.size(); ++t) region_after[sorted(T2[t])] = R2[t];
         std::shared_ptr<const OpMap> om;
         bool tried = false;
+        // The point of tet t (side s2) with coordinates b (non-negative, summing to about one),
+        // where t's corners are at their doubles: every coordinate but the largest as given
+        // (rounded to doubles, or double-doubles), the largest one minus the others, so the
+        // point is in t exactly; its coordinates exact sums of doubles. False (nothing set)
+        // where a corner is off its double or a product would underflow.
+        const auto place_expansion_dd = [&](const size_t n, const Tet& t, const std::array<dd::DD, 4>& bv) {
+            for (int c = 0; c < 4; ++c) {
+                if (!geo.at_double[s2][t[c]]) return false;
+            }
+            int m = 0;
+            for (int c = 1; c < 4; ++c) {
+                if (bv[c].hi > bv[m].hi) m = c;
+            }
+            dd::Expansion bm;
+            bm.c.push_back(1.);
+            for (int c = 0; c < 4; ++c) {
+                if (c == m) continue;
+                bm = dd::grow(bm, -bv[c].lo);
+                bm = dd::grow(bm, -bv[c].hi);
+            }
+            std::array<dd::Expansion, 3> x;
+            bool ok = bm.ok;
+            for (int d = 0; d < 3 && ok; ++d) {
+                for (int c = 0; c < 4; ++c) {
+                    const double xc = geo.X[s2][t[c]][d];
+                    x[d] = dd::sum(x[d], dd::scale(c == m ? bm : dd::of_dd(bv[c]), xc));
+                }
+                ok = x[d].ok;
+            }
+            if (!ok) return false;
+            exp_at[n] = std::move(x);
+            exact_at[n].reset();
+            return true;
+        };
+        const auto place_expansion = [&](const size_t n, const Tet& t, const Eigen::Vector4d& b) {
+            // normalized as place_exact() does (in doubles: the point moves by a rounding)
+            double sum = 0;
+            for (int c = 0; c < 4; ++c) sum += std::max(b[c], 0.);
+            if (!(sum > 0) || !std::isfinite(sum)) return false;
+            std::array<dd::DD, 4> bv;
+            for (int c = 0; c < 4; ++c) bv[c] = dd::DD{std::max(b[c], 0.) / sum, 0};
+            return place_expansion_dd(n, t, bv);
+        };
+        const auto exp_pos = [&](const size_t n) {
+            Eigen::Vector3d y;
+            for (int d = 0; d < 3; ++d) y[d] = dd::bounded((*exp_at[n])[d]).v.hi;
+            return y;
+        };
+        // One point's step in double-doubles: 1 if done (the point placed, as exactly as the
+        // exact step would, its bound added to placed_err), -1 if the point is provably in none of
+        // the operation's tets (as the exact step finds), 0 if the bounds cannot decide some step
+        // -- then nothing has changed, and the step is taken exactly.
+        const auto dd_step = [&](const size_t n) -> int {
+            const bool any = pts[n].region == VolumePoint::kAnyRegion;
+            const auto accept = [&](size_t q) { return any || R1[q] == pts[n].region; };
+            dd::Point pd;
+            if (exp_at[n]) {
+                for (int d = 0; d < 3; ++d) pd[d] = dd::bounded((*exp_at[n])[d]);
+            } else {
+                pd = dd::of(*exact_at[n]);
+            }
+            std::pair<size_t, DBary> loc;
+            const int w = geo.locate_dd(s1, T1, pd, accept, loc);
+            if (w < 0) {
+                // the exact step's fallback for a caller's point given as doubles
+                if (!moved[n] && pts[n].tail.empty() && geo.exact) return 0;
+                return -1;
+            }
+            if (w == 0) return 0;
+            if (!tried) {
+                om = op(k);
+                tried = true;
+            }
+            if (!om) return 0;
+            const size_t bt = loc.first;
+            Tet t = T1[bt];
+            DBary b = loc.second;
+            const Tet t0 = t;
+            const int mapped = om->apply_dd(t, b, forward);
+            if (mapped < 0) return 0;
+            const auto it = region_after.find(sorted(t));
+            if (it == region_after.end()) return 0;
+            const bool is_identity =
+                mapped == 0 && t == t0 &&
+                std::all_of(t.begin(), t.end(), [&](Vid v) { return geo.stays(v); });
+            // Verify the double-double output coordinates are tightly bounded before mutating
+            // any point/stats state; if a sliver lost too many bits, fall back to exact GMP.
+            int m = 0;
+            std::array<dd::DD, 4> bv;
+            double moved_by = 0;
+            if (!is_identity) {
+                for (int c = 1; c < 4; ++c) {
+                    if (b[c].v.hi > b[m].v.hi) m = c;
+                }
+                double rest_hi = 0;
+                for (int c = 0; c < 4; ++c) {
+                    if (!std::isfinite(b[c].v.hi) || !std::isfinite(b[c].v.lo) ||
+                        !std::isfinite(b[c].e)) {
+                        return 0;
+                    }
+                    bv[c] = b[c].v.hi <= 0 ? dd::DD{0, 0} : b[c].v;
+                    moved_by += b[c].e;
+                    if (c != m) rest_hi += bv[c].hi;
+                }
+                if (!(moved_by <= 0x1p-65) || !(rest_hi < 1. - 0x1p-50)) return 0;
+            }
+            // p strictly inside one tet is in no tet of another region: not on an interface
+            if (any) {
+                if (geo.exact) {
+                    pts[n].region = R1[bt];
+                } else if (fallback_reg[n] == VolumePoint::kAnyRegion) {
+                    fallback_reg[n] = R1[bt];
+                }
+            }
+            const uint32_t cur_reg = (pts[n].region == VolumePoint::kAnyRegion) ? R1[bt] : pts[n].region;
+            if (it->second != cur_reg) {
+                ++seen.region_changed;
+                if (!om->keeps_surface) pts[n].region = it->second;
+            }
+            if (is_identity) return 1;
+            // the coordinates rounded to two doubles in the tet, as the exact step rounds them
+            // (a double-double is two doubles; one below zero by its bound is the zero it may
+            // be), then placed exactly
+            const size_t K = precision[n];
+            const Eigen::Vector3d old_pos = pts[n].position;
+            Eigen::Vector3d new_pos;
+            if (place_expansion_dd(n, t, bv)) {
+                new_pos = exp_pos(n);
+            } else {
+                QBary bq;
+                Rat rest(0.);
+                for (int c = 0; c < 4; ++c) {
+                    if (c == m) continue;
+                    bq[c] = dd::exact(bv[c]);
+                    rest = rest + bq[c];
+                }
+                bq[m] = Rat(1.) - rest;
+                exact_at[n] = geo.place_q(s2, t, bq);
+                exp_at[n].reset();
+                new_pos = to_d(*exact_at[n]);
+            }
+            const Positions& P2 = geo.X[s2];
+            double diam = 0;
+            for (int a = 0; a < 4; ++a) {
+                for (int c = a + 1; c < 4; ++c) diam = std::max(diam, (P2[t[a]] - P2[t[c]]).norm());
+            }
+            // the rounding as in the exact step, and how far the bounds let the coordinates be
+            // off the exact image's: each coordinate's error moves the point by at most it times
+            // the tet's longest edge (twice, for the largest coordinate taking up the others')
+            placed_err[n] = dd::up(std::ldexp(diam, 5 - 53 * int(K)) + 2 * moved_by * diam);
+            if (pts[n].region == VolumePoint::kAnyRegion &&
+                (new_pos - old_pos).norm() > 1e-13 * std::max(1.0, old_pos.norm())) {
+                pts[n].region = it->second;
+            }
+            move_point(n, new_pos);
+            moved[n] = 1;
+            return 1;
+        };
         for (const size_t n : cand) {
             // the tet of the point's region holding it
             const bool any = pts[n].region == VolumePoint::kAnyRegion;
@@ -4302,13 +5021,38 @@ std::vector<VolumePoint> VolumeMap::map_once(
                     T1,
                     pts[n].position,
                     accept,
-                    exact_at[n] ? &*exact_at[n] : nullptr);
+                    exact_at[n].has_value() || exp_at[n].has_value(),
+                    [&]() -> const ExactPoint* {
+                        materialize(n);
+                        return &*exact_at[n];
+                    },
+                    [&]() -> dd::Point {
+                        if (exp_at[n]) {
+                            dd::Point q;
+                            for (int d = 0; d < 3; ++d) q[d] = dd::bounded((*exp_at[n])[d]);
+                            return q;
+                        }
+                        if (exact_at[n]) return dd::of(*exact_at[n]);
+                        return dd::of(pts[n].position);
+                    });
                 if (!loc) continue;
                 bt = loc->tet;
                 bb = loc->b;
                 if (!(loc->min_coordinate >= -1e-9)) continue; // not in the operation's tets
             } else {
-                if (!exact_at[n]) exact_at[n] = to_q(pts[n].position);
+                if (!exact_at[n] && !exp_at[n]) exact_at[n] = to_q(pts[n].position);
+                // Carried at two doubles: the step in double-doubles first, where their bounds
+                // decide every sign (Pair::map_dd), else exactly below.
+                if (K == 2 && !dbg_off("step")) { // DBG
+                    const int r = dd_step(n);
+                    if (r > 0) {
+                        ++seen.dd_steps;
+                        continue;
+                    }
+                    if (r < 0) continue; // provably in none of the operation's tets
+                    ++seen.exact_steps;
+                }
+                materialize(n);
                 // a point as the caller gave it (position and tail) stands for the exact one
                 // it was stored from, to within its last term's rounding: off a face of its
                 // region's tets by at most that, it is in them
@@ -4344,6 +5088,7 @@ std::vector<VolumePoint> VolumeMap::map_once(
                 bq = std::move(lq->second);
             }
             const auto check_interface = [&]() {
+                materialize(n);
                 bool multi_reg = false;
                 for (const uint32_t r : R1) {
                     if (r != R1[bt]) {
@@ -4421,7 +5166,10 @@ std::vector<VolumePoint> VolumeMap::map_once(
             // placed exactly, at the exact positions (or the doubles, exactly): the next
             // operation locates the point so, whatever thin tets it lands in
             if (K == 0) {
-                exact_at[n] = geo.place_exact(s2, t, b);
+                // at doubles' corners, the coordinates as round_bary() makes them -- all but the
+                // largest the doubles, the largest one minus the others -- the point an exact
+                // sum of doubles; else exactly at the exact positions
+                if (dbg_off("place") || !place_expansion(n, t, b)) exact_at[n] = geo.place_exact(s2, t, b); // DBG
             } else {
                 // the coordinates rounded to K doubles in the tet (non-negative, so the point
                 // stays in it, and in its region), then placed exactly: never rounded in space
@@ -4438,7 +5186,7 @@ std::vector<VolumePoint> VolumeMap::map_once(
                 }
                 placed_err[n] = std::ldexp(diam, 5 - 53 * int(K));
             }
-            const Eigen::Vector3d new_pos = to_d(*exact_at[n]);
+            const Eigen::Vector3d new_pos = exp_at[n] ? exp_pos(n) : to_d(*exact_at[n]);
             if (pts[n].region == VolumePoint::kAnyRegion && !pre_on_interface &&
                 (new_pos - old_pos).norm() > 1e-13 * std::max(1.0, old_pos.norm())) {
                 pts[n].region = it->second;
@@ -4446,6 +5194,7 @@ std::vector<VolumePoint> VolumeMap::map_once(
             move_point(n, new_pos);
             moved[n] = 1;
         }
+        seen.exact_locates += geo.n_exact_locates;
     }
     for (size_t n = 0; n < pts.size(); ++n) {
         if (!moved[n] && pts[n].region == VolumePoint::kAnyRegion &&
@@ -4458,6 +5207,7 @@ std::vector<VolumePoint> VolumeMap::map_once(
         add(m_shared->stats, seen);
     }
     for (size_t n = 0; n < pts.size(); ++n) {
+        materialize(n);
         if (moved[n]) exact_out[n] = std::move(exact_at[n]);
     }
     return pts;
