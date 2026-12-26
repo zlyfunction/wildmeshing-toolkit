@@ -955,13 +955,14 @@ the one it ends at.
     map's cells and a decomposition's face renamings in rationals -- rounded to K doubles
     between maps (never in space: the coordinates in the tet, so the point stays in it and in
     its region), and stored with K - 1 further terms (`VolumePoint::tail`), K raised until it
-    returns, at most 9. A point given with terms is mapped at that precision, so it comes back
-    the same way. A point carried so that is in a tet of another region of an operation (across
-    a face between regions) is in the tet of its own it is out of by no more than its
-    representation can be off -- its last placement's rounding, its last term's, or half a unit
-    in the last place of its doubles -- and nowhere else: out of all of an operation's tets, it
-    is out of the operation; never by a fixed tolerance. A point given as doubles that no tet at
-    the exact positions holds is located among the tets at the doubles (a point of the mesh as
+    returns, at most 9. A point given with terms is mapped with all of them, more than 8 too,
+    so it comes back the same way. A point carried so that is in a tet of another region of an
+    operation (across a face between regions) is in the tet of its own it is out of by no more
+    than its representation can be off -- its last placement's rounding, its last term's, or
+    half a unit in the last place of its doubles -- and nowhere else: out of all of an
+    operation's tets, it is out of the operation; never by a fixed tolerance. A point given as
+    doubles that no tet at the exact positions holds is located among the tets at the doubles
+    (a point of the mesh as
     its file has it) and taken at the same coordinates in the exact tet.
     On the coarse tetwild run 62 of 3,000 points get one term, and every point comes back to
     1e-15; on simwild's two spheres 231 of 2,000. With `certify` off, each point is mapped
