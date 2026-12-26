@@ -1357,59 +1357,9 @@ TEST_CASE("volume-surfaces-shared-star-patch-side-check", "[volume_surfaces]")
 
 TEST_CASE("volume-surfaces-tilted-outer-boundary-exactness", "[volume_surfaces]")
 {
-    // Closed conforming 3-tet mesh on 6 vertices with a tilted outer boundary on x + y + z = 1:
-    //   Stationary Tet A1 (not in T2): (v0, v1, v5, v3) -> outer face (v1, v5, v3) on x+y+z=1
-    //   Stationary Tet A2 (not in T2): (v0, v5, v2, v3) -> outer face (v5, v2, v3) on x+y+z=1
-    //   Moving     Tet B  (in T2):     (v0, v5, v1, v4) -> face (v0, v5, v4) lies on x = y,
-    //                                  which cuts the tilted outer face outside Tet B (z > 0).
+    // A closed mesh with a tilted outer boundary on x + y + z = 1 (slanted_histories).
     using namespace wmtk::history;
-
-    const std::vector<Eigen::Vector3d> vol_pos = {
-        {0.0, 0.0, 0.0},
-        {1.0, 0.0, 0.0},
-        {0.0, 1.0, 0.0},
-        {0.0, 0.0, 1.0},
-        {0.3, 0.1, -1.0},
-        {0.5, 0.5, 0.0},
-    };
-    const Eigen::Vector3d moved_v4(0.32, 0.12, -0.96);
-
-    SurfaceHistory sh;
-    sh.vertices = vol_pos;
-    sh.faces = {
-        {1, 5, 3},
-        {5, 2, 3},
-        {0, 3, 2},
-        {0, 1, 3},
-        {0, 2, 5},
-        {0, 5, 4},
-        {5, 1, 4},
-        {1, 0, 4},
-    };
-    sh.vertex_alive.assign(sh.vertices.size(), 1);
-    sh.face_alive.assign(sh.faces.size(), 1);
-    Edit se;
-    se.kind = EditKind::move_vertices;
-    se.moves.push_back(VertexMove{4, moved_v4, Eigen::Vector3d::Zero()});
-    sh.edits.push_back(se);
-
-    VolumeHistory vh;
-    vh.regions = {{0}};
-    vh.surface = surface_key(sh);
-    VolumeEdit ve;
-    ve.op = VolumeOp::smooth;
-    ve.first_edit = 0;
-    ve.n_edits = 1;
-    ve.vertices = {0, 5, 1, 4};
-    ve.positions = {vol_pos[0], vol_pos[5], vol_pos[1], vol_pos[4]};
-    ve.surface_before = {0, 5, 1, 4};
-    ve.surface_after = {0, 5, 1, 4};
-    ve.moved = {{3, moved_v4}};
-    ve.tets = {{{0, 1, 2, 3}}};
-    ve.regions = {0};
-    ve.op_vertices = {3};
-    vh.edits.push_back(ve);
-
+    const auto [sh, vh] = slanted_histories();
     VolumeMap vm(sh, vh);
     vm.build_all();
     REQUIRE(vm.stats().built == 1);
@@ -1492,5 +1442,110 @@ TEST_CASE("volume-surfaces-tilted-outer-boundary-exactness", "[volume_surfaces]"
         CHECK(st.capping_candidates == 0);
         CHECK(st.warnings() == 0);
         check_tilted_coplanar(out, 2);
+    }
+}
+
+TEST_CASE("volume-surfaces-vertices-on-outer-faces", "[volume_surfaces]")
+{
+    // Which vertices are written exactly to stay on a slanted face: any on an outer face, on the
+    // border of its sheet or not, whatever low parts the face's corners have; not those where a
+    // sheet crosses an inner face.
+    using wmtk::history::ExactPoint;
+    const auto exactly = [](const double x, const double y, const double z) {
+        return ExactPoint{{Q(x), Q(y), Q(z)}};
+    };
+    const auto combination = [](const std::array<int, 3>& w, const std::array<ExactPoint, 3>& c) {
+        ExactPoint x{{Q(0), Q(0), Q(0)}};
+        for (int k = 0; k < 3; ++k) {
+            for (int d = 0; d < 3; ++d) x[d] = x[d] + Q(w[k]) / Q(w[0] + w[1] + w[2]) * c[k][d];
+        }
+        VolumePoint p;
+        p.exact = std::make_shared<const ExactPoint>(x);
+        p.position = Eigen::Vector3d(x[0].to_double(), x[1].to_double(), x[2].to_double());
+        return p;
+    };
+    // the vertices of `s` by the plane of the face c: within 1e-9 of it, and exactly on it
+    const auto on_plane = [](const VolumeSurfaceMesh& s, const std::array<ExactPoint, 3>& c) {
+        std::pair<size_t, size_t> n = {0, 0};
+        for (const auto& p : s.vertices) {
+            const Q det = volume::qdet(c[0], c[1], c[2], exact_point(p));
+            n.first += std::abs(det.to_double()) < 1e-9;
+            n.second += det.get_sign() == 0;
+        }
+        return n;
+    };
+
+    SECTION("a sheet's border on a face whose corner has a low part")
+    {
+        for (const bool has_low : {false, true}) {
+            CAPTURE(has_low);
+            const double low = has_low ? 0x1p-60 : 0.;
+            const auto [sh, vh] = slanted_histories(low);
+            const VolumeMap vm(sh, vh);
+            const std::array<ExactPoint, 3> face = {
+                {exactly(0.5, 0.5, 0), {{Q(0), Q(1) + Q(low), Q(0)}}, exactly(0, 0, 1)}};
+            VolumeSurfaceMesh in;
+            in.vertices.resize(3);
+            in.vertices[0].position = Eigen::Vector3d(0.55, 0.05, -0.05);
+            in.vertices[1] = combination({{1, 1, 1}}, face);
+            in.vertices[2] = combination({{1, 2, 2}}, face);
+            in.triangles.push_back({{{0, 1, 2}}, 0, VolumePoint::kAnyRegion});
+            for (const bool forward : {true, false}) {
+                CAPTURE(forward);
+                VolumeSurfaceStats st;
+                const auto out = forward ? vm.surfaces_to_output(in, &st, true)
+                                         : vm.surfaces_to_input(in, &st, true);
+                CHECK(st.ops_touched == 1);
+                const auto [near, on] = on_plane(out, face);
+                CHECK(near == 2);
+                CHECK(on == 2);
+            }
+        }
+    }
+
+    SECTION("a sheet lying in the face")
+    {
+        const auto [sh, vh] = slanted_histories();
+        const VolumeMap vm(sh, vh);
+        const std::array<ExactPoint, 3> face = {
+            {exactly(0.5, 0.5, 0), exactly(0, 1, 0), exactly(0, 0, 1)}};
+        VolumeSurfaceMesh in;
+        in.vertices = {
+            combination({{1, 0, 0}}, face),
+            combination({{0, 1, 0}}, face),
+            combination({{0, 0, 1}}, face),
+            combination({{1, 2, 4}}, face)};
+        for (uint32_t k = 0; k < 3; ++k) {
+            in.triangles.push_back({{{k, (k + 1) % 3, 3}}, 0, VolumePoint::kAnyRegion});
+        }
+        VolumeSurfaceStats st;
+        const auto out = vm.surfaces_to_output(in, &st, true);
+        const auto [near, on] = on_plane(out, face);
+        CHECK(near == 4);
+        CHECK(on == 4);
+        CHECK(st.exact_vertices == 1);
+    }
+
+    SECTION("a sheet crossing an inner face")
+    {
+        const std::array<Eigen::Vector3d, 3> inner = {{{4, 4, 4}, {5, 4, 3}, {4, 5, 3}}};
+        const std::array<ExactPoint, 3> face = {
+            {exactly(4, 4, 4), exactly(5, 4, 3), exactly(4, 5, 3)}};
+        const auto [sh, vh] = slanted_histories(0, {inner});
+        const VolumeMap vm(sh, vh);
+        VolumeSurfaceMesh in;
+        in.vertices.resize(4);
+        in.vertices[0].position = Eigen::Vector3d(5, 4.3, 4);
+        in.vertices[1].position = Eigen::Vector3d(4, 4.3, 5);
+        in.vertices[2].position = Eigen::Vector3d(3.5, 4.3, 3.5);
+        in.vertices[3].position = Eigen::Vector3d(5, 4.3, 2.5);
+        in.vertices.push_back(combination({{1, 1, 1}}, face));
+        for (uint32_t k = 0; k < 4; ++k) {
+            in.triangles.push_back({{{k, (k + 1) % 4, 4}}, 0, VolumePoint::kAnyRegion});
+        }
+        VolumeSurfaceStats st;
+        const auto out = vm.surfaces_to_output(in, &st, true);
+        CHECK(on_plane(out, face).first == 1);
+        CHECK(st.exact_vertices == 0);
     }
 }

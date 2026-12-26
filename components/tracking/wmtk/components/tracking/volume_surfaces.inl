@@ -5569,8 +5569,9 @@ VolumeSurfaceMesh VolumeMap::map_surfaces(
         // Bounded sizes: a vertex this operation placed whose exact coordinates have grown past
         // kLimbs limbs is rounded -- through a tet, in its barycentric coordinates there, in a
         // canonical order (by vertex, the largest taking one minus the others: the same in every
-        // tet it is in, a zero kept zero, so it stays on the faces it is on); outside the moving
-        // tets, each coordinate to kTerms doubles. Every >3-gon holding a candidate vertex is
+        // tet it is in, a zero kept zero, so it stays on the faces it is on). Outside the moving
+        // tets there is no tet to round it in, and it keeps its exact coordinates: rounded in
+        // space it would leave a slanted outer face. Every >3-gon holding a candidate vertex is
         // triangulated first on the exact unrounded points (where every polygon is planar and
         // convex), and each rounding is accepted only if it collides with no other vertex, keeps
         // every incident triangle's normal oriented with its exact unrounded normal, and leaves
@@ -5626,10 +5627,7 @@ VolumeSurfaceMesh VolumeMap::map_surfaces(
 
                 const auto make_rounded = [&](const uint32_t id, const size_t terms) {
                     const auto w = where_r.find(id);
-                    // Outside T2 there are no barycentric weights to stay on an outer face;
-                    // coordinate-wise rounding in space would pull a boundary vertex off a tilted
-                    // surface, so keep its exact position.
-                    if (w == where_r.end()) return pos[id];
+                    if (w == where_r.end()) return pos[id]; // outside T2
                     Nz nz = w->second;
                     size_t m = 0;
                     for (size_t i = 1; i < nz.size(); ++i) {
@@ -6931,118 +6929,204 @@ VolumeSurfaceMesh VolumeMap::map_surfaces(
         }
         extend_tail(u, kBaseTail);
     }
-    // A degree-1 boundary vertex whose exact position lies on one or more tracked target surface
-    // triangles must stay on all of them: finite double expansions cannot stay on a tilted plane,
-    // so emit its exact coordinates whenever the truncated expansion leaves any matched triangle.
+    // A vertex on an outer face of the mesh must stay on it: a rounding off it to the outside is
+    // in no tet, and has no way back. Hardly any sum of doubles is on a slanted plane, so a vertex
+    // whose terms leave an outer face it is exactly on is written exactly. The outer faces are
+    // among the tracked ones, the target surface's, but not told from the others: a face counts as
+    // outer for a vertex on the border of its sheet, and for one whose triangles are all on one
+    // side of the face, or in it. A sheet crossing an inner face is on both sides of it, and its
+    // vertices there keep their terms.
     {
-        std::map<std::tuple<uint32_t, uint32_t, uint32_t>, int> sh_edge_cnt;
-        for (const auto& t : out.triangles) {
-            for (int k = 0; k < 3; ++k) {
-                uint32_t a = t.v[k], b = t.v[(k + 1) % 3];
-                if (a > b) std::swap(a, b);
-                ++sh_edge_cnt[std::make_tuple(t.sheet, a, b)];
-            }
-        }
-        std::vector<char> is_deg1(out_pos.size(), 0);
-        size_t n_cand = 0;
-        for (const auto& [ek, cnt] : sh_edge_cnt) {
-            if (cnt != 1) continue;
-            for (const uint32_t v : {std::get<1>(ek), std::get<2>(ek)}) {
-                if (!is_deg1[v] && u_has_rem[v]) {
-                    is_deg1[v] = 1;
-                    ++n_cand;
-                }
-            }
-        }
         const auto& s_verts = forward ? m_surface.output_vertices() : m_surface.input_vertices();
+        const auto& s_lo = forward ? m_surface.output_vertices_lo() : m_surface.input_vertices_lo();
         const auto& s_faces = forward ? m_surface.output_faces() : m_surface.input_faces();
         const auto& s_alive =
             forward ? m_surface.output_face_alive() : m_surface.input_face_alive();
-        if (n_cand > 0 && !s_faces.empty()) {
-            struct SurfTriBox
+        std::vector<uint32_t> todo; // the vertices with a residual: the others are written exactly
+        for (uint32_t u = 0; u < uint32_t(out_pos.size()); ++u) {
+            if (u_has_rem[u]) todo.push_back(u);
+        }
+        if (!todo.empty() && !s_faces.empty()) {
+            std::vector<char> on_border(out_pos.size(), 0);
             {
-                Eigen::Vector3d lo, hi;
-                std::array<uint64_t, 3> f;
+                std::vector<std::array<uint32_t, 3>> edges; // sheet, smaller vertex, larger
+                edges.reserve(3 * out.triangles.size());
+                for (const auto& t : out.triangles) {
+                    for (int k = 0; k < 3; ++k) {
+                        const uint32_t a = t.v[k], b = t.v[(k + 1) % 3];
+                        edges.push_back({{t.sheet, std::min(a, b), std::max(a, b)}});
+                    }
+                }
+                std::sort(edges.begin(), edges.end());
+                for (size_t i = 0; i < edges.size();) {
+                    size_t j = i + 1;
+                    while (j < edges.size() && edges[j] == edges[i]) ++j;
+                    if (j == i + 1) on_border[edges[i][1]] = on_border[edges[i][2]] = 1;
+                    i = j;
+                }
+            }
+            // the triangles at each vertex, once a vertex off the borders needs them
+            std::vector<std::vector<uint32_t>> tris_at;
+            const auto triangles_at = [&](const uint32_t u) -> const std::vector<uint32_t>& {
+                if (tris_at.empty()) {
+                    tris_at.resize(out_pos.size());
+                    for (uint32_t t = 0; t < uint32_t(out.triangles.size()); ++t) {
+                        for (const uint32_t v : out.triangles[t].v) tris_at[v].push_back(t);
+                    }
+                }
+                return tris_at[u];
             };
-            std::vector<SurfTriBox> sboxes;
-            sboxes.reserve(s_faces.size());
-            const double inf = std::numeric_limits<double>::infinity();
-            for (size_t fi = 0; fi < s_faces.size(); ++fi) {
-                if (fi < s_alive.size() && !s_alive[fi]) continue;
-                const auto& f = s_faces[fi];
-                if (f[0] >= s_verts.size() || f[1] >= s_verts.size() || f[2] >= s_verts.size()) {
+            // those vertices in a grid over their box: each face looks up the ones in its own
+            Eigen::Vector3d lo = out.vertices[todo[0]].position, hi = lo;
+            for (const uint32_t u : todo) {
+                lo = lo.cwiseMin(out.vertices[u].position);
+                hi = hi.cwiseMax(out.vertices[u].position);
+            }
+            const double cell = (hi - lo).maxCoeff() / std::cbrt(double(todo.size()));
+            const auto cell_of = [&](const Eigen::Vector3d& x) {
+                std::array<int64_t, 3> k;
+                for (int d = 0; d < 3; ++d) {
+                    const double c = (std::min(std::max(x[d], lo[d]), hi[d]) - lo[d]) / cell;
+                    k[d] = std::isfinite(c) ? int64_t(c) : 0;
+                }
+                return k;
+            };
+            std::unordered_map<std::array<int64_t, 3>, std::vector<uint32_t>, KeyHash> cells;
+            for (const uint32_t u : todo) cells[cell_of(out.vertices[u].position)].push_back(u);
+
+            constexpr double eps = std::numeric_limits<double>::epsilon();
+            struct ExactFace
+            {
+                ExactPoint a, b, c, n;
+                int i = 0, j = 0; // the coordinates the face is projected on
+            };
+            for (size_t f = 0; f < s_faces.size(); ++f) {
+                if (f < s_alive.size() && !s_alive[f]) continue;
+                const auto& t = s_faces[f];
+                if (t[0] >= s_verts.size() || t[1] >= s_verts.size() || t[2] >= s_verts.size()) {
                     continue;
                 }
-                const Eigen::Vector3d lo =
-                    s_verts[f[0]].cwiseMin(s_verts[f[1]]).cwiseMin(s_verts[f[2]]);
-                const Eigen::Vector3d hi =
-                    s_verts[f[0]].cwiseMax(s_verts[f[1]]).cwiseMax(s_verts[f[2]]);
-                sboxes.push_back(
-                    {{std::nextafter(lo[0], -inf),
-                      std::nextafter(lo[1], -inf),
-                      std::nextafter(lo[2], -inf)},
-                     {std::nextafter(hi[0], inf),
-                      std::nextafter(hi[1], inf),
-                      std::nextafter(hi[2], inf)},
-                     f});
-            }
-            const auto point_on_tri_exact = [&](const ExactPoint& P,
-                                                const std::array<uint64_t, 3>& f) -> bool {
-                const auto& va = s_verts[f[0]];
-                const auto& vb = s_verts[f[1]];
-                const auto& vc = s_verts[f[2]];
-                const ExactPoint A = {{Rat(va[0]), Rat(va[1]), Rat(va[2])}};
-                const ExactPoint B = {{Rat(vb[0]), Rat(vb[1]), Rat(vb[2])}};
-                const ExactPoint C = {{Rat(vc[0]), Rat(vc[1]), Rat(vc[2])}};
-                const Rat abx = B[0] - A[0], aby = B[1] - A[1], abz = B[2] - A[2];
-                const Rat acx = C[0] - A[0], acy = C[1] - A[1], acz = C[2] - A[2];
-                const Rat apx = P[0] - A[0], apy = P[1] - A[1], apz = P[2] - A[2];
-                const Rat nx = aby * acz - abz * acy;
-                const Rat ny = abz * acx - abx * acz;
-                const Rat nz = abx * acy - aby * acx;
-                if ((nx * apx + ny * apy + nz * apz).get_sign() != 0) return false;
-                const int ax = nx.get_sign() != 0 ? 0 : (ny.get_sign() != 0 ? 1 : 2);
-                const int u0 = (ax + 1) % 3, u1 = (ax + 2) % 3;
-                const auto cross2 = [&](const ExactPoint& X,
-                                        const ExactPoint& Y,
-                                        const ExactPoint& Z) {
-                    return (Y[u0] - X[u0]) * (Z[u1] - X[u1]) - (Y[u1] - X[u1]) * (Z[u0] - X[u0]);
+                const Eigen::Vector3d &a = s_verts[t[0]], &b = s_verts[t[1]], &c = s_verts[t[2]];
+                const double scale = std::max(
+                    {a.cwiseAbs().maxCoeff(), b.cwiseAbs().maxCoeff(), c.cwiseAbs().maxCoeff()});
+                // a corner's low part, and the rounding of a vertex, are below an ulp each
+                const Eigen::Vector3d pad = Eigen::Vector3d::Constant(4 * eps * scale + 1e-300);
+                const Eigen::Vector3d flo = a.cwiseMin(b).cwiseMin(c) - pad;
+                const Eigen::Vector3d fhi = a.cwiseMax(b).cwiseMax(c) + pad;
+                if ((fhi.array() < lo.array()).any() || (flo.array() > hi.array()).any()) continue;
+                const Eigen::Vector3d n = (b - a).cross(c - a);
+                const double n_norm = n.norm(), size = (b - a).norm() + (c - a).norm();
+                std::optional<ExactFace> q; // made for the first vertex the doubles cannot rule out
+                bool flat = false;
+                const auto exact_face = [&]() -> const ExactFace& {
+                    if (q) return *q;
+                    const auto corner = [&](const uint64_t v) {
+                        ExactPoint x = to_q(s_verts[v]);
+                        if (v < s_lo.size()) {
+                            for (int d = 0; d < 3; ++d) x[d] = x[d] + Rat(s_lo[v][d]);
+                        }
+                        return x;
+                    };
+                    q.emplace();
+                    q->a = corner(t[0]);
+                    q->b = corner(t[1]);
+                    q->c = corner(t[2]);
+                    ExactPoint e1, e2;
+                    for (int d = 0; d < 3; ++d) {
+                        e1[d] = q->b[d] - q->a[d];
+                        e2[d] = q->c[d] - q->a[d];
+                    }
+                    flat = true;
+                    for (int d = 0; d < 3; ++d) {
+                        const int i = (d + 1) % 3, j = (d + 2) % 3;
+                        q->n[d] = e1[i] * e2[j] - e1[j] * e2[i];
+                        if (q->n[d].get_sign() != 0) {
+                            flat = false;
+                            q->i = i;
+                            q->j = j;
+                        }
+                    }
+                    return *q;
                 };
-                const int s_area = cross2(A, B, C).get_sign();
-                if (s_area == 0) return false;
-                const int s0 = cross2(A, B, P).get_sign();
-                const int s1c = cross2(B, C, P).get_sign();
-                const int s2c = cross2(C, A, P).get_sign();
-                return (s0 == 0 || s0 == s_area) && (s1c == 0 || s1c == s_area) &&
-                       (s2c == 0 || s2c == s_area);
-            };
-            std::vector<size_t> matched;
-            for (size_t u = 0; u < out_pos.size(); ++u) {
-                if (!is_deg1[u]) continue;
-                const Eigen::Vector3d& pd = out.vertices[u].position;
-                matched.clear();
-                for (size_t sbi = 0; sbi < sboxes.size(); ++sbi) {
-                    const auto& tb = sboxes[sbi];
-                    if (pd[0] < tb.lo[0] || pd[0] > tb.hi[0] || pd[1] < tb.lo[1] ||
-                        pd[1] > tb.hi[1] || pd[2] < tb.lo[2] || pd[2] > tb.hi[2]) {
-                        continue;
+                // the side of the face's plane x is on, p its rounding: by the doubles where the
+                // rounding of n, of p and of the product cannot change it, else exactly
+                const auto side = [&](const ExactPoint& x, const Eigen::Vector3d& p) {
+                    const Eigen::Vector3d r = p - a;
+                    const double s = n.dot(r);
+                    const double err = 128 * eps *
+                                           (size * (scale + size) * r.norm() +
+                                            std::max(scale, p.cwiseAbs().maxCoeff()) * n_norm) +
+                                       1e-290;
+                    if (std::abs(s) > err) return s > 0 ? 1 : -1;
+                    const ExactFace& e = exact_face();
+                    Rat d(0.);
+                    for (int k = 0; k < 3; ++k) d = d + e.n[k] * (x[k] - e.a[k]);
+                    return d.get_sign();
+                };
+                const auto in_face = [&](const ExactPoint& x, const Eigen::Vector3d& p) {
+                    if (side(x, p) != 0) return false;
+                    const ExactFace& e = exact_face();
+                    if (flat) return false;
+                    int least = 1, most = -1;
+                    for (const auto& [X, Y] :
+                         {std::make_pair(&e.a, &e.b),
+                          std::make_pair(&e.b, &e.c),
+                          std::make_pair(&e.c, &e.a)}) {
+                        const int o = (((*Y)[e.i] - (*X)[e.i]) * (x[e.j] - (*X)[e.j]) -
+                                       ((*Y)[e.j] - (*X)[e.j]) * (x[e.i] - (*X)[e.i]))
+                                          .get_sign();
+                        least = std::min(least, o);
+                        most = std::max(most, o);
                     }
-                    if (point_on_tri_exact(out_pos[u], tb.f)) matched.push_back(sbi);
-                }
-                if (matched.empty()) continue;
-                bool all_on = true;
-                for (const size_t sbi : matched) {
-                    if (!point_on_tri_exact(emit_pos[u], sboxes[sbi].f)) {
-                        all_on = false;
-                        break;
+                    return least >= 0 || most <= 0;
+                };
+                const auto may_be_outer = [&](const uint32_t u) {
+                    if (on_border[u]) return true;
+                    int least = 0, most = 0;
+                    for (const uint32_t k : triangles_at(u)) {
+                        for (const uint32_t v : out.triangles[k].v) {
+                            if (v == u) continue;
+                            const int o = side(out_pos[v], out.vertices[v].position);
+                            least = std::min(least, o);
+                            most = std::max(most, o);
+                        }
+                        if (least < 0 && most > 0) return false;
                     }
+                    return true;
+                };
+                const auto check = [&](const std::vector<uint32_t>& bucket) {
+                    for (const uint32_t u : bucket) {
+                        if (!u_has_rem[u]) continue;
+                        VolumePoint& p = out.vertices[u];
+                        if ((p.position.array() < flo.array()).any() ||
+                            (p.position.array() > fhi.array()).any()) {
+                            continue;
+                        }
+                        if (!in_face(out_pos[u], p.position) || in_face(emit_pos[u], p.position) ||
+                            !may_be_outer(u)) {
+                            continue;
+                        }
+                        p.exact = std::make_shared<const ExactPoint>(out_pos[u]);
+                        emit_pos[u] = out_pos[u];
+                        for (int d = 0; d < 3; ++d) rem[u][d] = Rat(0.);
+                        u_exact[u] = 1;
+                        refresh_rem_meta(u);
+                    }
+                };
+                const auto k0 = cell_of(flo), k1 = cell_of(fhi);
+                double n_cells = 1;
+                for (int d = 0; d < 3; ++d) n_cells *= double(k1[d] - k0[d] + 1);
+                if (n_cells > double(cells.size())) {
+                    for (const auto& [k, bucket] : cells) check(bucket);
+                    continue;
                 }
-                if (!all_on) {
-                    out.vertices[u].exact = std::make_shared<const ExactPoint>(out_pos[u]);
-                    emit_pos[u] = out_pos[u];
-                    for (int d = 0; d < 3; ++d) rem[u][d] = Rat(0.);
-                    u_exact[u] = 1;
-                    refresh_rem_meta(u);
+                for (int64_t x = k0[0]; x <= k1[0]; ++x) {
+                    for (int64_t y = k0[1]; y <= k1[1]; ++y) {
+                        for (int64_t z = k0[2]; z <= k1[2]; ++z) {
+                            const auto it = cells.find({{x, y, z}});
+                            if (it != cells.end()) check(it->second);
+                        }
+                    }
                 }
             }
         }

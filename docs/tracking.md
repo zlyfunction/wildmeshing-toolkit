@@ -1036,13 +1036,17 @@ the one it ends at.
     floating-point expansions (`position` + `tail`) with as many further terms as keep every
     vertex apart, keep every triangle turned its way with residual below its altitude, and
     certify via an exact BVH check that truncation introduces no self-intersections or spurious
-    sheet crossings. A vertex whose next term would be below the doubles' range (2^-1074) is
-    written exactly instead (`VolumePoint::exact`, rationals; `exact_vertices`): no sum of
-    doubles keeps it apart from a vertex that close, or its triangles turned their way, and the
-    output stays the exact image, no vertex welded and no triangle dropped. A map back of a
-    forward map's output can make such vertices, cutting a hair off the faces it was cut on
-    (the forward output's further terms are its exact points rounded) and near those cuts again
-    in later operations, down past 2^-1074 within a few. **Certified exact geometry requires
+    sheet crossings. Two kinds of vertices are written exactly instead (`VolumePoint::exact`,
+    rationals; `exact_vertices`). One on a slanted outer face of the mesh, which its terms would
+    leave: off it to the outside it would be in no tet, with no way back. These are the vertices
+    of a sheet's border there, and of a sheet that lies in the face or touches it; a mesh that
+    fills a box has none, its faces being along the axes. And, rarely, one whose next term would
+    be below the doubles' range (2^-1074): no sum of doubles keeps it apart from a vertex that
+    close, or its triangles turned their way, and the output stays the exact image, no vertex
+    welded and no triangle dropped. A map back of a forward map's output can make such
+    vertices, cutting a hair off the faces it was cut on (the forward output's further terms
+    are its exact points rounded) and near those cuts again in later operations, down past
+    2^-1074 within a few. **Certified exact geometry requires
     the tails and exact points** (`with_tail=True, with_exact=True` in Python; `.vsurf` in the
     file route): rounded doubles alone (`V` without `V_tail`, or `.obj`) can collapse sliver
     triangles thinner than 1 ULP to zero area and merge nearby vertices
@@ -1160,7 +1164,8 @@ the one it ends at.
   V_out, F_out, sheets, regions, V_tail, V_exact, st = v.surfaces_to_output(
       V, F, sheets=sheets, with_tail=True, with_exact=True, stats=True, strict=True,
       num_threads=4)  # with_tail, with_exact for certified geometry; num_threads: stage 0's checks
-  # V_exact: {vertex: (Fraction, Fraction, Fraction)}, the vertices no expansion says (rare)
+  # V_exact: {vertex: (Fraction, Fraction, Fraction)}, the vertices no expansion says: on slanted
+  # outer faces of the mesh, and (rare) closer to another than 2^-1074
   V_back, F_back, sheets, regions = v.surfaces_to_input(
       V_out, F_out, sheets=sheets, regions=regions, V_tail=V_tail, V_exact=V_exact)
   # Without with_tail=True, V_out is rounded doubles only (see st["degenerate_in_doubles"])

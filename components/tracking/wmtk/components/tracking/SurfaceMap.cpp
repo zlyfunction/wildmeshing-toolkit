@@ -1465,6 +1465,7 @@ bool same_loop(const std::vector<uint64_t>& loop, const std::vector<uint64_t>& i
 
 SurfaceMap::SurfaceMap(const history::SurfaceHistory& h, const SurfaceMapOptions& options)
     : m_in_vertices(h.vertices)
+    , m_in_vertices_lo(h.vertices_lo)
     , m_in_faces(h.faces)
     , m_in_face_alive(h.face_alive)
 {
@@ -2515,6 +2516,7 @@ SurfaceMap::SurfaceMap(const history::SurfaceHistory& h, const SurfaceMapOptions
     }
 
     m_out_vertices = r.vertices();
+    m_out_vertices_lo = r.vertices_lo();
     m_out_faces = r.faces();
     m_out_face_alive = r.face_alive();
     m_out_features = r.features();
