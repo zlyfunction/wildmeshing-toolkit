@@ -956,7 +956,13 @@ the one it ends at.
     between maps (never in space: the coordinates in the tet, so the point stays in it and in
     its region), and stored with K - 1 further terms (`VolumePoint::tail`), K raised until it
     returns, at most 9. A point given with terms is mapped with all of them, more than 8 too,
-    so it comes back the same way. A point carried so that is in a tet of another region of an
+    so it comes back the same way. A point given with an exact position (`VolumePoint::exact`)
+    starts from it at level >= 1 even when `tail` is empty, and its output clears the input's
+    `exact` before certifying; if coordinate-wise rounding to 8 further terms still leaves a point
+    unable to return (e.g. on a slanted outer face of an unboxed mesh, where rounding nudges it
+    outside the mesh), `VolumeMap::map` keeps `VolumePoint::exact` on the output for both
+    certification and the caller (and clears it and counts `uncertified` if that exact point still
+    fails to return). A point carried so that is in a tet of another region of an
     operation (across a face between regions) is in the tet of its own it is out of by no more
     than its representation can be off -- its last placement's rounding, its last term's, or
     half a unit in the last place of its doubles -- and nowhere else: out of all of an

@@ -4604,6 +4604,7 @@ ExactPoint exact_of(const VolumePoint& p)
 /// what is left (a nonoverlapping expansion).
 void store(const ExactPoint& x, const size_t terms, VolumePoint& p)
 {
+    p.exact.reset();
     ExactPoint r = x;
     p.position = to_d(r);
     for (int d = 0; d < 3; ++d) r[d] = r[d] - Rat(p.position[d]);
@@ -4635,9 +4636,6 @@ std::vector<VolumePoint> VolumeMap::map(std::vector<VolumePoint> pts, const bool
     }
     const auto with_lo = [](std::vector<VolumePoint>& v) {
         for (auto& p : v) {
-            // a point map writes its points as doubles (its start's exact point is not its
-            // image's)
-            p.exact.reset();
             if (p.tail.size() == 1) {
                 p.lo = p.tail[0];
                 continue;
@@ -4664,7 +4662,9 @@ std::vector<VolumePoint> VolumeMap::map(std::vector<VolumePoint> pts, const bool
     std::vector<size_t> level(pts.size(), 0);
     std::vector<size_t> as_first(pts.size(), 0);
     for (size_t n = 0; n < pts.size(); ++n) {
-        level[n] = m_options.certify ? std::max(min_level, pts[n].tail.size()) : pts[n].tail.size();
+        const size_t given =
+            pts[n].exact ? std::max<size_t>(1, pts[n].tail.size()) : pts[n].tail.size();
+        level[n] = m_options.certify ? std::max(min_level, given) : given;
         as_first[n] = K(level[n]);
     }
     std::vector<std::optional<ExactPoint>> fin;
@@ -4690,6 +4690,7 @@ std::vector<VolumePoint> VolumeMap::map(std::vector<VolumePoint> pts, const bool
     }
     VolumeMapStats seen;
     constexpr size_t kMostTerms = 8;
+    std::vector<char> tried_exact(pts.size(), 0);
     while (!pending.empty()) {
         std::vector<VolumePoint> q;
         std::vector<size_t> prec;
@@ -4714,10 +4715,19 @@ std::vector<VolumePoint> VolumeMap::map(std::vector<VolumePoint> pts, const bool
         if (missed.empty()) break;
         // the missed points again, a level more precisely
         std::vector<VolumePoint> again;
-        std::vector<size_t> again_prec, next;
+        std::vector<size_t> again_prec, next, next_exact;
         for (const size_t n : missed) {
             if (level[n] + 1 > kMostTerms) {
-                ++seen.uncertified;
+                if (!tried_exact[n] && fin[n]) {
+                    // Coordinate-wise rounding failed to return (e.g., on a slanted outer face);
+                    // keep the exact output position for both certification and the caller.
+                    tried_exact[n] = 1;
+                    out[n].exact = std::make_shared<ExactPoint>(*fin[n]);
+                    next_exact.push_back(n);
+                } else {
+                    out[n].exact.reset();
+                    ++seen.uncertified;
+                }
                 continue;
             }
             ++level[n];
@@ -4725,18 +4735,21 @@ std::vector<VolumePoint> VolumeMap::map(std::vector<VolumePoint> pts, const bool
             again_prec.push_back(K(level[n]));
             next.push_back(n);
         }
-        if (next.empty()) break;
-        std::vector<std::optional<ExactPoint>> again_exact;
-        const std::vector<VolumePoint> redo =
-            map_once(again, forward, again_exact, false, &again_prec);
-        for (size_t m = 0; m < next.size(); ++m) {
-            const size_t n = next[m];
-            out[n] = redo[m];
-            if (again_exact[m]) {
-                fin[n] = again_exact[m];
-                store(*fin[n], level[n], out[n]);
+        if (next.empty() && next_exact.empty()) break;
+        if (!next.empty()) {
+            std::vector<std::optional<ExactPoint>> again_exact;
+            const std::vector<VolumePoint> redo =
+                map_once(again, forward, again_exact, false, &again_prec);
+            for (size_t m = 0; m < next.size(); ++m) {
+                const size_t n = next[m];
+                out[n] = redo[m];
+                if (again_exact[m]) {
+                    fin[n] = again_exact[m];
+                    store(*fin[n], level[n], out[n]);
+                }
             }
         }
+        next.insert(next.end(), next_exact.begin(), next_exact.end());
         pending = std::move(next);
     }
     for (const auto& p : out) {
@@ -4873,13 +4886,15 @@ std::vector<VolumePoint> VolumeMap::map_once(
     // (position and tail), else doubles alone
     std::vector<size_t> precision(pts.size(), 0);
     for (size_t n = 0; n < pts.size(); ++n) {
-        precision[n] = terms ? (*terms)[n] : pts[n].tail.empty() ? 0 : pts[n].tail.size() + 1;
+        precision[n] = terms ? (*terms)[n]
+                             : (!pts[n].tail.empty() ? pts[n].tail.size() + 1
+                                                     : (pts[n].exact ? size_t(2) : size_t(0)));
     }
     // a point given with exact starting coordinates or further terms starts there, exactly
     for (size_t n = 0; n < pts.size(); ++n) {
         if (init_exact) {
             exact_at[n] = (*init_exact)[n];
-        } else if (!pts[n].tail.empty() && pts[n].position.allFinite()) {
+        } else if ((pts[n].exact || !pts[n].tail.empty()) && pts[n].position.allFinite()) {
             exact_at[n] = exact_of(pts[n]);
         }
     }
@@ -5014,7 +5029,7 @@ std::vector<VolumePoint> VolumeMap::map_once(
             const int w = geo.locate_dd(s1, T1, pd, accept, loc);
             if (w < 0) {
                 // the exact step's fallback for a caller's point given as doubles
-                if (!moved[n] && pts[n].tail.empty() && geo.exact) return 0;
+                if (!moved[n] && !pts[n].exact && pts[n].tail.empty() && geo.exact) return 0;
                 return -1;
             }
             if (w == 0) return 0;
@@ -5212,7 +5227,7 @@ std::vector<VolumePoint> VolumeMap::map_once(
                 double slack = 0;
                 if (moved[n]) {
                     slack = placed_err[n];
-                } else if (init_exact) {
+                } else if (init_exact || pts[n].exact) {
                     slack = 0;
                 } else if (!pts[n].tail.empty()) {
                     slack =
@@ -5249,7 +5264,8 @@ std::vector<VolumePoint> VolumeMap::map_once(
                     std::pair<size_t, DBary> loc_f;
                     const int wf = geo.locate_dd(s1, T1, pd_f, accept, loc_f);
                     if (wf < 0) {
-                        if (!(!moved[n] && pts[n].tail.empty() && geo.exact && !init_exact))
+                        if (!(!moved[n] && !pts[n].exact && pts[n].tail.empty() && geo.exact &&
+                              !init_exact))
                             continue;
                     } else if (wf > 0) {
                         dd_hint = loc_f.first;
@@ -5277,7 +5293,8 @@ std::vector<VolumePoint> VolumeMap::map_once(
                     }
                 }
                 if (!lq) lq = geo.locate_q(s1, T1, *exact_at[n], accept, slack);
-                if (!lq && !moved[n] && pts[n].tail.empty() && geo.exact && !init_exact) {
+                if (!lq && !moved[n] && !pts[n].exact && pts[n].tail.empty() && geo.exact &&
+                    !init_exact) {
                     // Given as doubles, a point of the mesh as a file of the doubles has it: in
                     // none of the tets at the exact positions, the tet at the doubles holding it,
                     // exactly -- and then the point of the same coordinates in that tet at the

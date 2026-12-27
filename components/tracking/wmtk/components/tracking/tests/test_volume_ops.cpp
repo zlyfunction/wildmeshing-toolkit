@@ -347,3 +347,237 @@ TEST_CASE("volume-map-keeps-every-given-term", "[volume_map]")
         CHECK(vm.stats().uncertified == 0);
     }
 }
+
+TEST_CASE("volume-map-clears-input-exact", "[volume_map]")
+{
+    // A caller-supplied VolumePoint::exact must be cleared when store() writes the mapped image,
+    // before certify() maps the output back; otherwise certify() reads the stale input exact point.
+    using R = wmtk::Rational;
+    Scene sc = Scene::grid(4, 2, 3);
+    sc.start();
+    const size_t v = sc.vertex(2, 2, 2);
+    const State before = sc.s;
+    REQUIRE(sc.move(v, Eigen::Vector3d(2.05, 2.02, 2.03)));
+
+    const VolumeMap map(sc.surface_history(), sc.volume_history());
+    // Exact rational interior point in a tet incident to moved vertex v.
+    history::ExactPoint q;
+    int tet_side = -1;
+    for (size_t ti = 0; ti < before.T.size(); ++ti) {
+        const MTet& t = before.T[ti];
+        if (!has(t, v)) continue;
+        for (int d = 0; d < 3; ++d) {
+            q[d] = (R(before.P[t[0]][d]) + R(before.P[t[1]][d]) + R(before.P[t[2]][d]) +
+                    R(7) * R(before.P[t[3]][d])) /
+                   R(10);
+        }
+        tet_side = before.side[ti];
+        break;
+    }
+    REQUIRE(tet_side >= 0);
+    VolumePoint vp;
+    vp.position = Eigen::Vector3d(q[0].to_double(), q[1].to_double(), q[2].to_double());
+    vp.lo = Eigen::Vector3d(
+        (q[0] - R(vp.position[0])).to_double(),
+        (q[1] - R(vp.position[1])).to_double(),
+        (q[2] - R(vp.position[2])).to_double());
+    vp.tail = {vp.lo};
+    vp.exact = std::make_shared<history::ExactPoint>(q);
+    const auto reg = map.region_of(sc.tags_of(tet_side));
+    REQUIRE(reg);
+    vp.region = *reg;
+
+    const auto out = map.to_output({vp});
+    REQUIRE((out[0].position - vp.position).norm() > 1e-4);
+    CHECK(map.stats().uncertified == 0);
+    CHECK(out[0].tail.size() <= 1);
+    const auto back = map.to_input(out);
+    CHECK(map.stats().uncertified == 0);
+    CHECK((back[0].position - vp.position).norm() < 1e-14);
+}
+
+TEST_CASE("volume-map-exact-fallback-on-slanted-outer-face", "[volume_map]")
+{
+    // On an unboxed slanted outer face, coordinate-wise rounding in store() can pull a mapped
+    // point ~2^-53K outside the mesh into vacuum, causing certify() and round-trip to miss the
+    // outer operation. Keeping VolumePoint::exact when coordinate-wise rounding fails to return
+    // preserves exact invertibility without adding any tolerance.
+    using R = wmtk::Rational;
+    std::vector<Eigen::Vector3d> P = {
+        {0.0, 0.0, 0.0},
+        {1.0, 0.0, 0.3},
+        {0.0, 1.0, 0.7},
+        {0.2, 0.2, 1.5},
+    };
+    const std::array<size_t, 4> tet{{0, 1, 2, 3}};
+    std::vector<std::array<size_t, 3>> faces = {{{0, 1, 2}}, {{0, 3, 1}}, {{1, 3, 2}}, {{2, 3, 0}}};
+    history::TrackedSurfaceRecorder srec(
+        faces,
+        [&](size_t v) { return P[v]; },
+        [](const std::array<size_t, 3>& f) { return f; });
+    history::VolumeRecorder vrec;
+
+    auto capture = [&]() {
+        history::VolumeCapture c;
+        c.tets = {tet};
+        c.tags = {{1}};
+        c.vertices = {0, 1, 2, 3};
+        c.positions = P;
+        c.surface = srec.vertex_ids(c.vertices);
+        return c;
+    };
+
+    const history::VolumeCapture before = capture();
+    const std::vector<Eigen::Vector3d> P0 = P;
+    P[0] = Eigen::Vector3d(0.05, 0.03, -0.04);
+    history::TrackedSurfaceRecorder::Change ch;
+    ch.kind = history::EditKind::move_vertices;
+    ch.written = {0};
+    const auto edits = srec.commit(std::move(ch));
+    vrec.commit(history::VolumeOp::smooth, edits, {0}, before, capture());
+
+    const auto sh = srec.history();
+    history::VolumeHistory vh = vrec.history();
+    vh.surface = history::surface_key(sh);
+    const VolumeMap map(sh, vh);
+
+    // Sample 15 exact rational points on the slanted outer face (0, 1, 2).
+    std::vector<VolumePoint> pts;
+    std::vector<history::ExactPoint> qs;
+    for (int i0 = 1; i0 <= 5; ++i0) {
+        for (int i1 = 1; i1 <= 6 - i0; ++i1) {
+            const int i2 = 7 - i0 - i1;
+            history::ExactPoint q;
+            for (int d = 0; d < 3; ++d) {
+                q[d] = (R(i0) * R(P0[0][d]) + R(i1) * R(P0[1][d]) + R(i2) * R(P0[2][d])) / R(7);
+            }
+            VolumePoint vp;
+            vp.position = Eigen::Vector3d(q[0].to_double(), q[1].to_double(), q[2].to_double());
+            vp.lo = Eigen::Vector3d(
+                (q[0] - R(vp.position[0])).to_double(),
+                (q[1] - R(vp.position[1])).to_double(),
+                (q[2] - R(vp.position[2])).to_double());
+            vp.tail = {vp.lo};
+            vp.exact = std::make_shared<history::ExactPoint>(q);
+            vp.region = 0;
+            pts.push_back(vp);
+            qs.push_back(q);
+        }
+    }
+
+    const auto out = map.to_output(pts);
+    CHECK(map.stats().uncertified == 0);
+    size_t n_exact = 0;
+    for (const auto& p : out) {
+        if (p.exact) ++n_exact;
+    }
+    CHECK(n_exact > 0);
+    const auto back = map.to_input(out);
+    CHECK(map.stats().uncertified == 0);
+    for (size_t i = 0; i < pts.size(); ++i) {
+        CHECK((back[i].position - pts[i].position).norm() < 1e-14);
+    }
+}
+
+TEST_CASE("volume-map-exact-input-without-tail-starts-at-level-1", "[volume_map]")
+{
+    // A caller passing VolumePoint::exact with an empty tail on a slanted outer face must start at
+    // level >= 1 (K >= 2) rather than level 0 (K = 0), so certify() does not accept a plain-double
+    // output lying slightly outside the slanted face via double-precision locate slack.
+    using R = wmtk::Rational;
+    std::vector<Eigen::Vector3d> P = {
+        {0.0, 0.0, 0.0},
+        {1.0, 0.0, 0.3},
+        {0.0, 1.0, 0.7},
+        {0.2, 0.2, 1.5},
+    };
+    const std::array<size_t, 4> tet{{0, 1, 2, 3}};
+    std::vector<std::array<size_t, 3>> faces = {{{0, 1, 2}}, {{0, 3, 1}}, {{1, 3, 2}}, {{2, 3, 0}}};
+    history::TrackedSurfaceRecorder srec(
+        faces,
+        [&](size_t v) { return P[v]; },
+        [](const std::array<size_t, 3>& f) { return f; });
+    history::VolumeRecorder vrec;
+
+    auto capture = [&]() {
+        history::VolumeCapture c;
+        c.tets = {tet};
+        c.tags = {{1}};
+        c.vertices = {0, 1, 2, 3};
+        c.positions = P;
+        c.surface = srec.vertex_ids(c.vertices);
+        return c;
+    };
+
+    const history::VolumeCapture before = capture();
+    const std::vector<Eigen::Vector3d> P0 = P;
+    P[0] = Eigen::Vector3d(0.05, 0.03, -0.04);
+    history::TrackedSurfaceRecorder::Change ch;
+    ch.kind = history::EditKind::move_vertices;
+    ch.written = {0};
+    const auto edits = srec.commit(std::move(ch));
+    vrec.commit(history::VolumeOp::smooth, edits, {0}, before, capture());
+
+    const auto sh = srec.history();
+    history::VolumeHistory vh = vrec.history();
+    vh.surface = history::surface_key(sh);
+    const VolumeMap map(sh, vh);
+
+    // Exact signed volume helper for checking whether an output point lies on/inside the tet.
+    const auto exact_of_pt = [](const VolumePoint& p) {
+        if (p.exact) return *p.exact;
+        history::ExactPoint q{{R(p.position[0]), R(p.position[1]), R(p.position[2])}};
+        for (const auto& t : p.tail) {
+            for (int d = 0; d < 3; ++d) q[d] = q[d] + R(t[d]);
+        }
+        return q;
+    };
+    const auto orient3d_q = [](const history::ExactPoint& a,
+                               const history::ExactPoint& b,
+                               const history::ExactPoint& c,
+                               const history::ExactPoint& d) {
+        const R x1 = a[0] - d[0], y1 = a[1] - d[1], z1 = a[2] - d[2];
+        const R x2 = b[0] - d[0], y2 = b[1] - d[1], z2 = b[2] - d[2];
+        const R x3 = c[0] - d[0], y3 = c[1] - d[1], z3 = c[2] - d[2];
+        return x1 * (y2 * z3 - y3 * z2) - y1 * (x2 * z3 - x3 * z2) + z1 * (x2 * y3 - x3 * y2);
+    };
+    std::array<history::ExactPoint, 4> Pout;
+    for (int k = 0; k < 4; ++k) Pout[k] = {R(P[k][0]), R(P[k][1]), R(P[k][2])};
+    const R vol = orient3d_q(Pout[0], Pout[1], Pout[2], Pout[3]);
+    REQUIRE(vol.get_sign() != 0);
+
+    // Same 15 exact rational points on the slanted outer face (0, 1, 2), but with empty tail/lo.
+    std::vector<VolumePoint> pts;
+    for (int i0 = 1; i0 <= 5; ++i0) {
+        for (int i1 = 1; i1 <= 6 - i0; ++i1) {
+            const int i2 = 7 - i0 - i1;
+            history::ExactPoint q;
+            for (int d = 0; d < 3; ++d) {
+                q[d] = (R(i0) * R(P0[0][d]) + R(i1) * R(P0[1][d]) + R(i2) * R(P0[2][d])) / R(7);
+            }
+            VolumePoint vp;
+            vp.position = Eigen::Vector3d(q[0].to_double(), q[1].to_double(), q[2].to_double());
+            vp.exact = std::make_shared<history::ExactPoint>(q);
+            vp.region = 0;
+            pts.push_back(vp);
+        }
+    }
+
+    const auto out = map.to_output(pts);
+    CHECK(map.stats().uncertified == 0);
+    size_t n_exact = 0;
+    for (size_t i = 0; i < out.size(); ++i) {
+        if (out[i].exact) ++n_exact;
+        // The stored output (exact if kept, else position + tail) must stay on/inside the tet
+        // face (0, 1, 2) rather than escaping into vacuum at level 0.
+        const history::ExactPoint y = exact_of_pt(out[i]);
+        const R s3 = orient3d_q(Pout[0], Pout[1], Pout[2], y);
+        CHECK((s3 * vol).get_sign() >= 0);
+    }
+    CHECK(n_exact > 0);
+    const auto back = map.to_input(out);
+    CHECK(map.stats().uncertified == 0);
+    for (size_t i = 0; i < pts.size(); ++i) {
+        CHECK((back[i].position - pts[i].position).norm() < 1e-14);
+    }
+}
