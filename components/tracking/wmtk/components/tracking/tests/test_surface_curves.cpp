@@ -810,3 +810,82 @@ TEST_CASE("surface-curves-exact-distance-unnormalized-bary", "[surfaces][trackin
     CHECK(w.imprecise == 0);
     CHECK(w.total() == 0);
 }
+
+TEST_CASE("surface-curves-exact-distance-underflow", "[surfaces][tracking]")
+{
+    // A curve segment of length ~1e-305 with an unnormalized endpoint (as emitted by a previous
+    // mapping) projects its normalized round-trip image strictly inside the segment. Without
+    // exponent scaling before to_double()/norm(), |W|^2 and |U x W| both underflow to 0 and
+    // exact_distance() returns NaN, causing a spurious imprecise warning.
+    history::SurfaceHistory h;
+    h.vertices = {
+        {0.0, 0.0, 0.0},
+        {1.0, 0.0, 0.0},
+        {0.0, 1.0, 0.0},
+    };
+    h.vertex_alive = {1, 1, 1};
+    h.faces = {{0, 1, 2}};
+    h.face_alive = {1};
+    h.edits.push_back(history::Edit{
+        history::EditKind::move_vertices,
+        {},
+        {},
+        {{2, Eigen::Vector3d(0.1, 1.0, 0.0), Eigen::Vector3d::Zero()}}});
+
+    tracking::SurfaceMapOptions opts;
+    opts.certify = true;
+    const SurfaceMap map(h, opts);
+    REQUIRE(map.build_warnings().total() == 0);
+
+    const tracking::SurfaceCurve curve = {tracking::SurfaceSegment{
+        0,
+        {Eigen::Vector3d(1.1487479109252545, 5.0077839250994135e-304, 2.3395340025188631e-307),
+         Eigen::Vector3d(1.0, 0.0, 0.0)}}};
+    tracking::MapWarnings w;
+    const auto out = map.curves_to_output({curve}, &w);
+    REQUIRE(out.size() == 1);
+    REQUIRE(out[0].size() == 1);
+    REQUIRE(out[0][0].size() == 1);
+    CHECK(w.imprecise == 0);
+    CHECK(w.total() == 0);
+
+    // Also verify point and curve certification when homogeneous barycentric sums are ~1e-307 so
+    // unscaled (b.x * a.sum - a.x * b.sum).to_double() underflows to 0 and would falsely pass an
+    // under-precise point without setting lo.
+    history::SurfaceHistory h_tiny;
+    h_tiny.vertices = {
+        {0.0, 0.0, 0.0},
+        {1.0, 0.0, 0.0},
+        {1.0, 1.0, 0.0},
+        {0.0, 1.0, 0.0},
+        {0.5, 0.5, 0.0},
+    };
+    h_tiny.vertex_alive = {1, 1, 1, 1, 1};
+    h_tiny.faces = {{0, 1, 4}, {1, 2, 4}, {2, 3, 4}, {3, 0, 4}};
+    h_tiny.face_alive = {1, 1, 1, 1};
+    h_tiny.edits.push_back(history::Edit{
+        history::EditKind::move_vertices,
+        {},
+        {},
+        {{4, Eigen::Vector3d(0.7, 0.3, 0.0), Eigen::Vector3d::Zero()}}});
+    tracking::SurfaceMapOptions tiny_opts;
+    tiny_opts.certify = true;
+    tiny_opts.source_accuracy = 0x1p-70;
+    const SurfaceMap map_tiny(h_tiny, tiny_opts);
+    REQUIRE(map_tiny.build_warnings().total() == 0);
+
+    tracking::MapWarnings wp, wc;
+    const double tiny = 1e-307;
+    const auto pts_out = map_tiny.to_output({{0, tiny * Eigen::Vector3d(0.2, 0.3, 0.5)}}, &wp);
+    CHECK(wp.total() == 0);
+    REQUIRE(pts_out.size() == 1);
+    CHECK(pts_out[0].face != std::numeric_limits<uint64_t>::max());
+    CHECK((pts_out[0].lo.array() != 0).any());
+
+    const tracking::SurfaceCurve tiny_curve = {tracking::SurfaceSegment{
+        0,
+        {tiny * Eigen::Vector3d(0.6, 0.2, 0.2), tiny * Eigen::Vector3d(0.2, 0.6, 0.2)}}};
+    const auto curves_out = map_tiny.curves_to_output({tiny_curve}, &wc);
+    CHECK(wc.total() == 0);
+    REQUIRE(curves_out.size() == 1);
+}

@@ -326,6 +326,49 @@ Eigen::Matrix3d corner_matrix(
     for (int k = 0; k < 3; ++k) P.col(k) = vertices[faces[f][k]];
     return P;
 }
+/// Scales a non-zero Dyadic to (-2, -1] U [1, 2) and records its binary exponent; 0 gives 0.
+double scaled_double(const Dyadic& x, long& exp)
+{
+    if (x.sign() == 0) {
+        exp = 0;
+        return 0.;
+    }
+    exp = x.ilogb();
+    return x.scaled(-exp).to_double();
+}
+/// Scaled Euclidean norm of a 3-vector of Dyadics: returns |v * 2^-exp| in [1, 2*sqrt(3)]
+/// (or 0 with exp = 0 if v == 0), avoiding underflow/overflow at any scale.
+double scaled_norm(const std::array<Dyadic, 3>& v, long& exp)
+{
+    bool any = false;
+    long mx = 0;
+    for (const Dyadic& c : v) {
+        if (c.sign() == 0) continue;
+        const long e = c.ilogb();
+        if (!any || e > mx) {
+            mx = e;
+            any = true;
+        }
+    }
+    if (!any) {
+        exp = 0;
+        return 0.;
+    }
+    exp = mx;
+    return Eigen::Vector3d(
+               v[0].scaled(-mx).to_double(),
+               v[1].scaled(-mx).to_double(),
+               v[2].scaled(-mx).to_double())
+        .norm();
+}
+/// m * 2^exp, clamping out-of-range binary exponents to 0 or +-inf.
+double ldexp_clamped(const double m, const long exp)
+{
+    if (m == 0) return 0.;
+    if (exp < -2000) return 0.;
+    if (exp > 2000) return std::copysign(std::numeric_limits<double>::infinity(), m);
+    return std::ldexp(m, int(exp));
+}
 /// The bounding box diagonal of the vertices of the live faces.
 double diagonal_of(
     const std::vector<Eigen::Vector3d>& vertices,
@@ -341,7 +384,7 @@ double diagonal_of(
             hi = hi.cwiseMax(vertices[v]);
         }
     }
-    const double d = (hi - lo).norm();
+    const double d = (hi - lo).stableNorm();
     return std::isfinite(d) ? d : 0.;
 }
 /// The linear part of barycentric3 on triangle t: a displacement in space to the change of the
@@ -874,11 +917,15 @@ double distance_below(const Hom& a, const Hom& b)
     if (a.known() && b.known()) {
         const exact::Exact3 x = a.value(), y = b.value();
         const Dyadic s = x[0] + x[1] + x[2], t = y[0] + y[1] + y[2];
-        // x_k / s - y_k / t = (x_k t - y_k s) / (s t): the numerator exactly, the rest in doubles.
-        const double st = s.to_double() * t.to_double();
+        // x_k / s - y_k / t = (x_k t - y_k s) / (s t), scaled before converting to doubles.
+        long es = 0, et = 0;
+        const double st = std::abs(scaled_double(s, es) * scaled_double(t, et));
+        if (st == 0) return 0.;
         double m = 0;
         for (int k = 0; k < 3; ++k) {
-            m = std::max(m, std::abs((x[k] * t - y[k] * s).to_double()) / st);
+            long en = 0;
+            const double num = std::abs(scaled_double(x[k] * t - y[k] * s, en));
+            m = std::max(m, ldexp_clamped(num / st, en - es - et));
         }
         return m * (1 - 0x1p-48);
     }
@@ -2862,14 +2909,18 @@ ExactPosition exact_position(
     }
     return out;
 }
-/// b - a for two points: the differences exact, then rounded once each, so the result is as
-/// accurate as doubles are however close the points.
-Eigen::Vector3d exact_difference(const ExactPosition& a, const ExactPosition& b)
+/// |b - a| for two points: exact differences, scaled by their leading exponent before taking the
+/// norm, so the result stays accurate across the full dyadic exponent range without underflow.
+double exact_distance(const ExactPosition& a, const ExactPosition& b)
 {
-    const double scale = a.sum.to_double() * b.sum.to_double();
-    Eigen::Vector3d out;
-    for (int d = 0; d < 3; ++d) out[d] = (b.x[d] * a.sum - a.x[d] * b.sum).to_double() / scale;
-    return out;
+    std::array<Dyadic, 3> diff;
+    for (int d = 0; d < 3; ++d) diff[d] = b.x[d] * a.sum - a.x[d] * b.sum;
+    long ed = 0, ea = 0, eb = 0;
+    const double dn = scaled_norm(diff, ed);
+    if (dn == 0) return 0.;
+    const double sa = scaled_double(a.sum, ea), sb = scaled_double(b.sum, eb);
+    if (sa == 0 || sb == 0) return std::numeric_limits<double>::infinity();
+    return ldexp_clamped(dn / std::abs(sa * sb), ed - ea - eb);
 }
 /// The distance from q to the segment from a to b, to a few units in its own last place however
 /// small it is: which part of the segment is nearest, and the cross product, exactly.
@@ -2883,15 +2934,21 @@ double exact_distance(const ExactPosition& q, const ExactPosition& a, const Exac
     }
     const Dyadic dot = U[0] * W[0] + U[1] * W[1] + U[2] * W[2];
     const Dyadic ww = W[0] * W[0] + W[1] * W[1] + W[2] * W[2];
-    if (ww.sign() == 0 || dot.sign() <= 0) return exact_difference(a, q).norm();
+    if (ww.sign() == 0 || dot.sign() <= 0) return exact_distance(a, q);
     // (q - a) . (b - a) >= |b - a|^2  <=>  dot * sb >= ww * sq.
-    if ((dot * b.sum - ww * q.sum).sign() >= 0) return exact_difference(b, q).norm();
-    // |U x W| / |W| = dist sa sq.
-    const Dyadic c0 = U[1] * W[2] - U[2] * W[1], c1 = U[2] * W[0] - U[0] * W[2],
-                 c2 = U[0] * W[1] - U[1] * W[0];
-    const double cross = Eigen::Vector3d(c0.to_double(), c1.to_double(), c2.to_double()).norm();
-    const double w = Eigen::Vector3d(W[0].to_double(), W[1].to_double(), W[2].to_double()).norm();
-    return cross / w / (a.sum.to_double() * q.sum.to_double());
+    if ((dot * b.sum - ww * q.sum).sign() >= 0) return exact_distance(b, q);
+    // |U x W| / |W| = dist sa sq; scale each vector by its leading exponent before taking norms.
+    const std::array<Dyadic, 3> c = {
+        U[1] * W[2] - U[2] * W[1],
+        U[2] * W[0] - U[0] * W[2],
+        U[0] * W[1] - U[1] * W[0]};
+    long ec = 0, ew = 0, ea = 0, eq = 0;
+    const double cross = scaled_norm(c, ec);
+    if (cross == 0) return 0.;
+    const double w = scaled_norm(W, ew);
+    const double sa = scaled_double(a.sum, ea), sq = scaled_double(q.sum, eq);
+    if (sa == 0 || sq == 0) return std::numeric_limits<double>::infinity();
+    return ldexp_clamped(cross / (w * std::abs(sa * sq)), ec - ew - ea - eq);
 }
 
 /// The rounds of raising precision a point or a curve gets before it is given up on.
@@ -2942,7 +2999,7 @@ SurfaceMap::map(std::vector<SurfacePoint> pts, const bool forward, MapWarnings* 
                 const ExactPosition x =
                     exact_position(vertices, faces[given[i].face], given[i].bary, given[i].lo);
                 const ExactPosition y = exact_position(vertices, faces[b.face], b.bary, b.lo);
-                ok = exact_difference(x, y).norm() <= allowed;
+                ok = exact_distance(x, y) <= allowed;
             }
             if (!ok) failed.push_back(i);
         }
@@ -3681,14 +3738,22 @@ std::vector<std::vector<SurfaceCurve>> SurfaceMap::map_curves_once(
                                 }
                                 return;
                             }
-                            const double sums = (x[0] + x[1] + x[2]).to_double() *
-                                                (y[0] + y[1] + y[2]).to_double() *
-                                                (z[0] + z[1] + z[2]).to_double();
+                            long ex = 0, ey = 0, ez = 0, ed = 0;
+                            const double sums = std::abs(
+                                scaled_double(x[0] + x[1] + x[2], ex) *
+                                scaled_double(y[0] + y[1] + y[2], ey) *
+                                scaled_double(z[0] + z[1] + z[2], ez));
+                            const double dm = std::abs(scaled_double(D, ed));
                             const double ab = std::hypot(
                                 difference(fb.x, fb.xl, fa.x, fa.xl),
                                 difference(fb.y, fb.yl, fa.y, fa.yl));
-                            const double exact_d = std::abs(D.to_double()) /
-                                                   (sums * std::max(ab, 0x1p-1000)) * (1 - 0x1p-40);
+                            int eab = 0;
+                            const double abm = std::frexp(std::max(ab, 0x1p-1000), &eab);
+                            const double exact_d = sums > 0 ? ldexp_clamped(
+                                                                  dm / (sums * abm),
+                                                                  ed - ex - ey - ez - long(eab)) *
+                                                                  (1 - 0x1p-40)
+                                                            : 0.;
                             if (exact_d < kNear) {
                                 for (const size_t m : {n, q.a, q.b})
                                     shortest[m] = std::min(shortest[m], exact_d);
