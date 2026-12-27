@@ -500,3 +500,127 @@ TEST_CASE("tracking-memory-route-isotropic-features", "[tracking]" + release_onl
     CHECK(report.at("round_trip_max_displacement").get<double>() < 1e-8);
     CHECK(report.at("output_faces").at("one_feature_edge").at("faces").get<size_t>() > 0);
 }
+
+TEST_CASE("tracking-app-reads-subnormal-doubles", "[tracking]")
+{
+    // Subnormal numbers (e.g., 1.344784091278878e-308 < DBL_MIN) written out with precision(17)
+    // must be read back cleanly in map points, map .tail, and map_curves .tail files (libc++'s
+    // istream::operator>> sets failbit on underflow ERANGE), while malformed tokens and overflow
+    // are still rejected.
+    wmtk::history::SurfaceHistory h;
+    h.vertices = {
+        {0.0, 0.0, 0.0},
+        {1.0, 0.0, 0.0},
+        {1.0, 1.0, 0.0},
+        {0.0, 1.0, 0.0},
+        {0.5, 0.5, 0.0},
+    };
+    h.vertex_alive = {1, 1, 1, 1, 1};
+    h.faces = {{0, 1, 4}, {1, 2, 4}, {2, 3, 4}, {3, 0, 4}};
+    h.face_alive = {1, 1, 1, 1};
+    h.edits.push_back(wmtk::history::Edit{
+        wmtk::history::EditKind::move_vertices,
+        {},
+        {},
+        {{4, Eigen::Vector3d(0.45, 0.55, 0.0), Eigen::Vector3d::Zero()}}});
+
+    const fs::path dir = fs::temp_directory_path() / "wmtk_tracking_subnormal_io";
+    fs::remove_all(dir);
+    fs::create_directories(dir);
+    h.save((dir / "test.history").string());
+
+    const double sub = 1.344784091278878e-308;
+    const double min_sub = std::numeric_limits<double>::denorm_min();
+    REQUIRE(std::fpclassify(sub) == FP_SUBNORMAL);
+    REQUIRE(std::fpclassify(min_sub) == FP_SUBNORMAL);
+
+    // 1. Write and read back subnormals in map points + map .tail.
+    {
+        std::ofstream pf(dir / "pts.txt");
+        pf.precision(17);
+        pf << "0 " << sub << " " << (0.5 - sub) << " " << 0.5 << "\n";
+        std::ofstream tf(dir / "pts.txt.tail");
+        tf.precision(17);
+        tf << "0 1 " << sub << " " << (-sub) << " " << min_sub << "\n";
+    }
+    REQUIRE_NOTHROW(tracking::tracking(
+        {{"application", "tracking"},
+         {"input_dir", dir.string()},
+         {"history", "test.history"},
+         {"operation", "map"},
+         {"direction", "to_output"},
+         {"points", "pts.txt"},
+         {"output_points", "pts_out.txt"}}));
+    {
+        std::ifstream of(dir / "pts_out.txt");
+        int64_t f = -1;
+        double b0 = 0, b1 = 0, b2 = 0;
+        REQUIRE(bool(of >> f >> b0 >> b1 >> b2));
+        CHECK(f >= 0);
+        CHECK(std::abs(b0 + b1 + b2 - 1.0) < 1e-12);
+    }
+
+    // 2. Write and read back subnormals in map_curves segments + map_curves .tail.
+    {
+        std::ofstream cf(dir / "curves.txt");
+        cf.precision(17);
+        cf << "0 0 " << sub << " " << 0.4 << " " << 0.6 << " " << 0.3 << " " << 0.3 << " " << 0.4
+           << "\n";
+        std::ofstream tf(dir / "curves.txt.tail");
+        tf.precision(17);
+        tf << "0 0 1 " << sub << " " << (-sub) << " " << 0.0 << "\n";
+        tf << "0 1 1 " << min_sub << " " << (-min_sub) << " " << 0.0 << "\n";
+    }
+    REQUIRE_NOTHROW(tracking::tracking(
+        {{"application", "tracking"},
+         {"input_dir", dir.string()},
+         {"history", "test.history"},
+         {"operation", "map_curves"},
+         {"direction", "to_output"},
+         {"points", "curves.txt"},
+         {"output_points", "curves_out.txt"}}));
+    REQUIRE(fs::exists(dir / "curves_out.txt"));
+    CHECK(fs::file_size(dir / "curves_out.txt") > 0);
+
+    // 3. Reject malformed tokens and overflow in points, point .tail, and curve .tail files.
+    auto check_bad = [&](const std::string& op,
+                         const std::string& pts_name,
+                         const std::string& pts_body,
+                         const std::string& tail_body) {
+        {
+            std::ofstream pf(dir / pts_name);
+            pf << pts_body;
+        }
+        {
+            std::ofstream tf(dir / (pts_name + ".tail"));
+            tf << tail_body;
+        }
+        CHECK_THROWS_AS(
+            tracking::tracking(
+                {{"application", "tracking"},
+                 {"input_dir", dir.string()},
+                 {"history", "test.history"},
+                 {"operation", op},
+                 {"direction", "to_output"},
+                 {"points", pts_name},
+                 {"output_points", pts_name + ".out"}}),
+            std::runtime_error);
+    };
+
+    check_bad("map", "bad_pt_fmt.txt", "0 0.2abc 0.3 0.5\n", "");
+    check_bad("map", "bad_pt_ovf.txt", "0 1e400 0.3 0.5\n", "");
+    check_bad("map", "bad_pt_tail_fmt.txt", "0 0.3 0.3 0.4\n", "0 1 nope 0 0\n");
+    check_bad("map", "bad_pt_tail_ovf.txt", "0 0.3 0.3 0.4\n", "0 1 1e400 0 0\n");
+    check_bad(
+        "map_curves",
+        "bad_cv_tail_fmt.txt",
+        "0 0 0.2 0.3 0.5 0.3 0.3 0.4\n",
+        "0 0 1 0.1bad 0 0\n");
+    check_bad(
+        "map_curves",
+        "bad_cv_tail_ovf.txt",
+        "0 0 0.2 0.3 0.5 0.3 0.3 0.4\n",
+        "0 0 1 -1e400 0 0\n");
+
+    fs::remove_all(dir);
+}

@@ -19,7 +19,9 @@
 #include <Eigen/Geometry>
 
 #include <algorithm>
+#include <cerrno>
 #include <cmath>
+#include <cstdlib>
 #include <optional>
 
 namespace wmtk::components::tracking {
@@ -164,6 +166,43 @@ Eigen::Vector3d position(
     return p.bary[0] * V[f[0]] + p.bary[1] * V[f[1]] + p.bary[2] * V[f[2]];
 }
 
+const char* skip_ws(const char* p)
+{
+    while (*p == ' ' || *p == '\t' || *p == '\r') ++p;
+    return p;
+}
+
+/// Parses one finite double with strtod: accepts subnormal numbers (unlike libc++'s
+/// istream::operator>> which sets failbit on underflow ERANGE), rejects malformed tokens,
+/// NaN, and overflow (HUGE_VAL / inf).
+bool parse_double(const char*& p, double& out)
+{
+    p = skip_ws(p);
+    if (!*p) return false;
+    char* end = nullptr;
+    const double d = std::strtod(p, &end);
+    if (end == p) return false;
+    if (*end != '\0' && *end != ' ' && *end != '\t' && *end != '\r') return false;
+    if (!std::isfinite(d)) return false;
+    out = d;
+    p = end;
+    return true;
+}
+
+bool parse_size(const char*& p, size_t& out)
+{
+    p = skip_ws(p);
+    if (!*p || *p == '-' || *p == '+') return false;
+    errno = 0;
+    char* end = nullptr;
+    const unsigned long long v = std::strtoull(p, &end, 10);
+    if (end == p || errno == ERANGE) return false;
+    if (*end != '\0' && *end != ' ' && *end != '\t' && *end != '\r') return false;
+    out = size_t(v);
+    p = end;
+    return true;
+}
+
 /// One point per line, whitespace-separated numbers, '#' starting a comment. See the spec.
 std::vector<std::vector<double>> read_points(const std::string& path, const size_t n)
 {
@@ -173,9 +212,15 @@ std::vector<std::vector<double>> read_points(const std::string& path, const size
     std::string line;
     for (size_t number = 1; std::getline(in, line); ++number) {
         line = line.substr(0, line.find('#'));
-        std::istringstream ss(line);
+        const char* p = line.c_str();
         std::vector<double> row;
-        for (double x; ss >> x;) row.push_back(x);
+        while (*(p = skip_ws(p))) {
+            double x = 0;
+            if (!parse_double(p, x)) {
+                log_and_throw_error("{}:{}: invalid number", path, number);
+            }
+            row.push_back(x);
+        }
         if (row.empty()) continue;
         if (row.size() != n) {
             log_and_throw_error("{}:{}: {} numbers, expected {}", path, number, row.size(), n);
@@ -238,15 +283,26 @@ void map_points(
     // terms (three coordinates each) to the point on line `row` (from 0).
     std::vector<Eigen::Vector3d> lows;
     if (std::ifstream tails(points_path + ".tail"); tails) {
+        const std::string tail_path = points_path + ".tail";
         std::string line;
-        while (std::getline(tails, line)) {
-            std::istringstream ss(line);
+        for (size_t number = 1; std::getline(tails, line); ++number) {
+            line = line.substr(0, line.find('#'));
+            const char* p = skip_ws(line.c_str());
+            if (!*p) continue;
             size_t row = 0, n = 0;
-            if (!(ss >> row >> n)) continue;
+            if (!parse_size(p, row) || !parse_size(p, n)) {
+                log_and_throw_error("{}:{}: expected `row n t...`", tail_path, number);
+            }
             if (row >= lows.size()) lows.resize(row + 1, Eigen::Vector3d::Zero());
             for (size_t i = 0; i < n; ++i) {
                 Eigen::Vector3d t;
-                if (ss >> t[0] >> t[1] >> t[2]) lows[row] += t;
+                if (!parse_double(p, t[0]) || !parse_double(p, t[1]) || !parse_double(p, t[2])) {
+                    log_and_throw_error("{}:{}: expected {} terms", tail_path, number, n);
+                }
+                lows[row] += t;
+            }
+            if (*skip_ws(p) != '\0') {
+                log_and_throw_error("{}:{}: unexpected trailing tokens", tail_path, number);
             }
         }
     }
@@ -356,18 +412,25 @@ void read_tails(const std::string& path, const std::vector<SurfaceSegment*>& row
     if (!in) return;
     std::string line;
     for (size_t number = 1; std::getline(in, line); ++number) {
-        std::istringstream ss(line);
-        size_t row = 0, n = 0;
-        int end = 0;
-        if (!(ss >> row >> end >> n)) continue;
-        if (row >= rows.size() || end < 0 || end > 1) {
-            log_and_throw_error("{}:{}: no segment end {} {}", path, number, row, end);
+        line = line.substr(0, line.find('#'));
+        const char* p = skip_ws(line.c_str());
+        if (!*p) continue;
+        size_t row = 0, end_u = 0, n = 0;
+        if (!parse_size(p, row) || !parse_size(p, end_u) || !parse_size(p, n)) {
+            log_and_throw_error("{}:{}: expected `row end n t...`", path, number);
         }
+        if (row >= rows.size() || end_u > 1) {
+            log_and_throw_error("{}:{}: no segment end {} {}", path, number, row, end_u);
+        }
+        const int end = int(end_u);
         BaryTail t(n);
         for (Eigen::Vector3d& x : t) {
-            if (!(ss >> x[0] >> x[1] >> x[2])) {
+            if (!parse_double(p, x[0]) || !parse_double(p, x[1]) || !parse_double(p, x[2])) {
                 log_and_throw_error("{}:{}: expected {} terms", path, number, n);
             }
+        }
+        if (*skip_ws(p) != '\0') {
+            log_and_throw_error("{}:{}: unexpected trailing tokens", path, number);
         }
         SurfaceSegment& s = *rows[row];
         auto both = s.tail ? *s.tail : std::array<BaryTail, 2>{};

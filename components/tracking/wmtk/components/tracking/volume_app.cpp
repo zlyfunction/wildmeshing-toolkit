@@ -15,6 +15,8 @@
 
 #include <algorithm>
 #include <array>
+#include <cmath>
+#include <cstdlib>
 #include <fstream>
 #include <map>
 #include <optional>
@@ -343,14 +345,17 @@ void map_volume_points(
     if (!in) log_and_throw_error("Could not read {}", points_path);
     std::vector<std::vector<double>> rows;
     std::string line;
-    const auto parse_doubles_line = [](const char* p) {
+    const auto parse_doubles_line = [&](const char* p) {
         std::vector<double> out;
         while (*p) {
             while (*p == ' ' || *p == '\t' || *p == '\r') ++p;
             if (!*p) break;
             char* end = nullptr;
             const double d = std::strtod(p, &end);
-            if (end == p) break;
+            if (end == p || !std::isfinite(d) ||
+                (*end != '\0' && *end != ' ' && *end != '\t' && *end != '\r')) {
+                log_and_throw_error("{}: invalid number", points_path);
+            }
             out.push_back(d);
             p = end;
         }
@@ -478,7 +483,8 @@ VolumeSurfaceMesh read_volume_surface(const std::string& path)
                 if (!*p_str) break;
                 char* end = nullptr;
                 const double d = std::strtod(p_str, &end);
-                if (end == p_str || !std::isfinite(d)) {
+                if (end == p_str || !std::isfinite(d) ||
+                    (*end != '\0' && *end != ' ' && *end != '\t' && *end != '\r')) {
                     log_and_throw_error("{}: `v x y z [x y z]...` with finite numbers", path);
                 }
                 x.push_back(d);

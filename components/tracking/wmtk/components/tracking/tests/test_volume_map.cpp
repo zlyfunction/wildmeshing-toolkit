@@ -1087,6 +1087,23 @@ TEST_CASE("volume-map-app", "[volume_map]")
         REQUIRE(f >> x[0] >> x[1] >> x[2]);
         CHECK(x.allFinite());
     }
+    // Subnormal numbers are accepted in map_volume input, while overflow and malformed tokens fail.
+    {
+        std::ofstream f(points);
+        f.precision(17);
+        f << "0.5 0.4 0.3 " << 1.344784091278878e-308 << " 0 0\n";
+    }
+    CHECK_NOTHROW(components::tracking::tracking(j));
+    {
+        std::ofstream f(points);
+        f << "0.5 1e400 0.3\n";
+    }
+    CHECK_THROWS_AS(components::tracking::tracking(j), std::runtime_error);
+    {
+        std::ofstream f(points);
+        f << "0.5 0.4abc 0.3\n";
+    }
+    CHECK_THROWS_AS(components::tracking::tracking(j), std::runtime_error);
     j = base;
     j["operation"] = "volume";
     j["samples"] = 50;
