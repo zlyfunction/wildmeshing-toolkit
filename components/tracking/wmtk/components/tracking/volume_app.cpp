@@ -2,6 +2,7 @@
 
 #include "VolumeMap.hpp"
 #include "tracking.hpp"
+#include "volume_geometry.hpp"
 #include "volume_io.hpp"
 
 #include <wmtk/utils/getRSS.h>
@@ -276,6 +277,30 @@ nlohmann::json volume_info(
         out = std::make_shared<const TetMeshData>(tet_mesh_data(*output_tet_mesh));
         loc.emplace(out);
     }
+    const auto locate_point = [&](const VolumePoint& vp, const uint32_t group) -> int64_t {
+        const auto [t, b] =
+            group == uint32_t(-1) ? loc->locate(vp.position) : loc->locate(vp.position, group);
+        if (t >= 0 && (group == uint32_t(-1) || out->groups[size_t(t)] == group)) return t;
+        if (vp.exact || !vp.tail.empty()) {
+            using Q = wmtk::Rational;
+            volume::QPoint x = vp.exact ? *vp.exact : volume::to_q(vp.position);
+            Eigen::Vector3d pad = Eigen::Vector3d::Zero();
+            if (!vp.exact) {
+                for (const auto& tl : vp.tail) {
+                    for (int d = 0; d < 3; ++d) {
+                        x[d] = x[d] + Q(tl[d]);
+                        pad[d] += std::abs(tl[d]);
+                    }
+                }
+            }
+            const int64_t te = loc->locate_exact(vp.position, x, pad, group).first;
+            if (te >= 0) return te;
+        } else {
+            const int64_t tu = loc->locate_within_ulp(vp.position, group).first;
+            if (tu >= 0) return tu;
+        }
+        return t;
+    };
     for (size_t i = 0; i < n; ++i) {
         const Eigen::Vector3d y = there[i].position;
         Eigen::Matrix3d J;
@@ -284,12 +309,14 @@ nlohmann::json volume_info(
         const double d = (y - pts[i].position).norm() / diag;
         trip.push_back((back[i].position - pts[i].position).norm() / diag);
         if (loc) {
-            const auto [t, b] = loc->locate(y);
-            located += t >= 0;
+            located += locate_point(there[i], uint32_t(-1)) >= 0;
             const auto& want = in.group_sets[in.groups[from[i]]];
             const auto g = std::find(out->group_sets.begin(), out->group_sets.end(), want);
-            kept += g != out->group_sets.end() &&
-                    loc->in_group(y, uint32_t(g - out->group_sets.begin()));
+            if (g != out->group_sets.end()) {
+                const uint32_t gid = uint32_t(g - out->group_sets.begin());
+                const int64_t tg = locate_point(there[i], gid);
+                kept += tg >= 0 && out->groups[size_t(tg)] == gid;
+            }
         }
         if (there[i].position == pts[i].position) continue; // never in an operation's tets
         ++moved;

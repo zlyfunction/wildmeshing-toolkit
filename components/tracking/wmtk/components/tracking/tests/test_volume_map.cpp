@@ -2443,3 +2443,100 @@ TEST_CASE("volume-tracking-locate-small-tet-375264", "[volume_map]")
     CHECK(loc.locate_within_ulp(far, 0).first < 0);
     (void)pos_plain;
 }
+
+TEST_CASE("volume-map-app-locates-small-tet-375264", "[volume_map]")
+{
+    // Regression test for volume_app.cpp sampling report on a small tet (from Thingi10K 375264
+    // tet 492, shifted by a small smooth edit): TetLocator::locate() uses a 1e-9 * tet_size
+    // tolerance smaller than the coordinate rounding error, so locating mapped VolumePoints using
+    // only rounded .position undercounts both `located` and `regions_kept`.
+    using history::SurfaceHistory;
+    using history::VolumeEdit;
+    using history::VolumeHistory;
+    using history::VolumeOp;
+
+    const std::vector<Eigen::Vector3d> P0 = {
+        {0x1.41fd881f1524bp+5, 0x1.1179b4220f71ap+6, 0x1.87a73b26bafd8p+1},
+        {0x1.41fd881f1524p+5, 0x1.1179b42df8283p+6, 0x1.87a734282936ap+1},
+        {0x1.41fd881f1526ep+5, 0x1.1179b42df8291p+6, 0x1.87a7342829513p+1},
+        {0x1.41fd881f1526ep+5, 0x1.1179b42df827fp+6, 0x1.87a7342829513p+1},
+    };
+    // Keep vertex 0 moving outward slightly along (P0[0] - P0[1]) so the tet stays positive.
+    std::vector<Eigen::Vector3d> P1 = P0;
+    P1[0] = P0[0] + 0.1 * (P0[0] - P0[1]);
+
+    auto make_mesh = [](const std::vector<Eigen::Vector3d>& P) {
+        MeshData m;
+        m.V.resize(4, 3);
+        for (int i = 0; i < 4; ++i) m.V.row(i) = P[size_t(i)].transpose();
+        CellData block;
+        block.connectivity.resize(1, 4);
+        for (int k = 0; k < 4; ++k) block.connectivity(0, k) = k;
+        DataMatrix<uint8_t> tags(1, 1);
+        tags(0, 0) = 1;
+        block.attributes["tags"] = {tags, {"mat0"}};
+        m.cells[CellType::Tetrahedron] = std::move(block);
+        return m;
+    };
+
+    SurfaceHistory sh;
+    sh.vertices = P0;
+    sh.vertex_alive.assign(4, 1);
+    constexpr int kF[4][3] = {{1, 2, 3}, {0, 2, 3}, {0, 1, 3}, {0, 1, 2}};
+    for (int f = 0; f < 4; ++f) {
+        std::array<uint64_t, 3> g = {{uint64_t(kF[f][0]), uint64_t(kF[f][1]), uint64_t(kF[f][2])}};
+        if (volume::orient(P0[g[0]], P0[g[1]], P0[g[2]], P0[size_t(f)]) > 0) std::swap(g[1], g[2]);
+        sh.faces.push_back(g);
+    }
+    sh.face_alive.assign(4, 1);
+    history::Edit se;
+    se.kind = history::EditKind::move_vertices;
+    se.moves.push_back({0, P1[0]});
+    sh.edits.push_back(se);
+
+    VolumeHistory vh;
+    vh.regions = {{0}};
+    vh.tag_names[0] = "mat0";
+    vh.surface = surface_key(sh);
+    VolumeEdit ve;
+    ve.op = VolumeOp::smooth;
+    ve.first_edit = 0;
+    ve.n_edits = 1;
+    ve.vertices = {0, 1, 2, 3};
+    ve.positions = P0;
+    ve.surface_before = {0, 1, 2, 3};
+    ve.surface_after = {0, 1, 2, 3};
+    ve.moved = {{0, P1[0]}};
+    ve.tets = {{{0, 1, 2, 3}}};
+    ve.regions = {0};
+    ve.op_vertices = {0};
+    vh.edits.push_back(ve);
+
+    const MeshMap meshes{{"start", make_mesh(P0)}, {"end", make_mesh(P1)}};
+    nlohmann::json j = {
+        {"history", nlohmann::json::binary(sh.to_bytes())},
+        {"volume_history", nlohmann::json::binary(vh.to_bytes())},
+        {"operation", "volume"},
+        {"tet_mesh", "start"},
+        {"output_tet_mesh", "end"},
+        {"samples", 200},
+        {"source_accuracy", std::ldexp(1.0, -60)}};
+    const auto [outputs, report] = components::tracking::tracking(j, meshes);
+    CHECK(outputs.empty());
+    REQUIRE(report.at("stats").at("built") == 1);
+    REQUIRE(report.at("stats").at("failed") == 0);
+    INFO(
+        "located=" << report.at("located") << " regions_kept=" << report.at("regions_kept")
+                   << " moved=" << report.at("moved")
+                   << " tailed=" << report.at("stats").at("tailed"));
+    CHECK(report.at("located") == 200);
+    CHECK(report.at("regions_kept") == 200);
+
+    // Also exercise the plain-double (no tail) fallback path via locate_within_ulp.
+    j["certify"] = false;
+    const auto [outputs_plain, report_plain] = components::tracking::tracking(j, meshes);
+    CHECK(outputs_plain.empty());
+    REQUIRE(report_plain.at("stats").at("tailed") == 0);
+    CHECK(report_plain.at("located") == 200);
+    CHECK(report_plain.at("regions_kept") == 200);
+}
