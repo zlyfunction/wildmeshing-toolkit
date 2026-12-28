@@ -511,7 +511,44 @@ std::vector<TetPoint> VolumeTracking::map_points(
         }
         const auto [t, b] =
             g ? locate.locate(there[i].position, *g) : locate.locate(there[i].position);
-        if (t < 0) continue;
+        if (t < 0) {
+            const uint32_t pref_group = g.value_or(uint32_t(-1));
+            if (there[i].exact || !there[i].tail.empty()) {
+                volume::QPoint x =
+                    there[i].exact ? *there[i].exact : volume::to_q(there[i].position);
+                Eigen::Vector3d pad = Eigen::Vector3d::Zero();
+                if (!there[i].exact) {
+                    for (const auto& tl : there[i].tail) {
+                        for (int d = 0; d < 3; ++d) {
+                            x[d] = x[d] + Q(tl[d]);
+                            pad[d] += std::abs(tl[d]);
+                        }
+                    }
+                }
+                const auto [te, l] = locate.locate_exact(there[i].position, x, pad, pref_group);
+                if (te < 0) continue;
+                out[i].tet = uint64_t(te);
+                std::array<Q, 4> r = l;
+                for (int k = 0; k < 4; ++k) {
+                    out[i].bary[k] = r[k].to_double();
+                    r[k] = r[k] - Q(out[i].bary[k]);
+                }
+                for (size_t n = 0; n < there[i].tail.size(); ++n) {
+                    Eigen::Vector4d term;
+                    for (int k = 0; k < 4; ++k) {
+                        term[k] = r[k].to_double();
+                        r[k] = r[k] - Q(term[k]);
+                    }
+                    out[i].tail.push_back(term);
+                }
+                if (!out[i].tail.empty()) out[i].lo = out[i].tail[0];
+            } else {
+                const auto [tu, bu] = locate.locate_within_ulp(there[i].position, pref_group);
+                if (tu < 0) continue;
+                out[i] = {uint64_t(tu), bu, Eigen::Vector4d::Zero(), {}};
+            }
+            continue;
+        }
         out[i] = {uint64_t(t), b, Eigen::Vector4d::Zero(), {}};
         if (there[i].tail.empty()) continue;
         // A point with further terms: its coordinates exactly, in the tet of the located one's

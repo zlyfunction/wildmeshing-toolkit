@@ -1,6 +1,7 @@
 #pragma once
 
 #include <wmtk/MeshData.hpp>
+#include <wmtk/utils/Rational.hpp>
 
 #include <Eigen/Core>
 
@@ -48,11 +49,27 @@ public:
     /// locate(), preferring a tet in group set `group` among those holding p to a rounding (a
     /// point on a face between two regions); any tet if none of the group does.
     std::pair<int64_t, Eigen::Vector4d> locate(const Eigen::Vector3d& p, uint32_t group) const;
+    /// Exact rational point location for fallback when locate() returned -1 on a point with tail
+    /// or exact coordinates: searches candidates covering both `x` and the rounding of `hint`
+    /// expanded by `search_pad`, preferring `group` when `group != uint32_t(-1)`.
+    std::pair<int64_t, std::array<wmtk::Rational, 4>> locate_exact(
+        const Eigen::Vector3d& hint,
+        const std::array<wmtk::Rational, 3>& x,
+        const Eigen::Vector3d& search_pad,
+        uint32_t group = uint32_t(-1)) const;
+    /// Fallback when locate() returned -1 for a plain-double point: finds a tet intersecting the
+    /// exact IEEE-754 half-ULP rounding box of `p`, preferring `group` when `group != uint32_t(-1)`.
+    std::pair<int64_t, Eigen::Vector4d> locate_within_ulp(
+        const Eigen::Vector3d& p,
+        uint32_t group = uint32_t(-1)) const;
     /// Whether a tet in group set `group` holds p, its faces included, to a rounding: a point
     /// on a face between two regions is in both.
     bool in_group(const Eigen::Vector3d& p, uint32_t group) const;
 
 private:
+    std::vector<uint32_t> candidates_in_box(
+        const Eigen::Vector3d& box_lo,
+        const Eigen::Vector3d& box_hi) const;
     std::shared_ptr<const TetMeshData> m_mesh;
     Eigen::Vector3d m_lo = Eigen::Vector3d::Zero();
     double m_h = 1;

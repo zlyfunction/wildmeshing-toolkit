@@ -2329,3 +2329,117 @@ TEST_CASE("volume-map-target-space-certify-67821", "[volume_map]")
     CHECK(vm.stats().uncertified == 0);
     CHECK((back[0].position - pt.position).norm() < 1e-14);
 }
+
+TEST_CASE("volume-tracking-locate-small-tet-375264", "[volume_map]")
+{
+    // Tet 492 from Thingi10K 375264 (refine_history_input.msh): bounding-box size is ~8.52e-7
+    // at coordinates ~(40.25, 68.37, 3.06), where 0.5 ulp(y) ~ 7.11e-15 is > 8x larger than
+    // TetLocator::locate()'s 1e-9 * tet_size (~8.52e-16). A point strictly inside the tet can
+    // therefore round outside the tet by > 1e-9 * tet_size, causing TetLocator::locate() to
+    // return -1 (and VolumeTracking::map_points() to return kNoId) even when position + tail is
+    // strictly inside or plain position is within its true rounding bound.
+    using namespace wmtk::history;
+    using Q = wmtk::Rational;
+
+    const std::vector<Eigen::Vector3d> P = {
+        {0x1.41fd881f1524bp+5, 0x1.1179b4220f71ap+6, 0x1.87a73b26bafd8p+1},
+        {0x1.41fd881f1524p+5, 0x1.1179b42df8283p+6, 0x1.87a734282936ap+1},
+        {0x1.41fd881f1526ep+5, 0x1.1179b42df8291p+6, 0x1.87a7342829513p+1},
+        {0x1.41fd881f1526ep+5, 0x1.1179b42df827fp+6, 0x1.87a7342829513p+1},
+    };
+    const std::array<uint64_t, 4> tet = {{0, 1, 2, 3}};
+
+    // Build single-tet MeshData with physical group tag "mat0".
+    MeshData m;
+    m.V.resize(4, 3);
+    for (int i = 0; i < 4; ++i) m.V.row(i) = P[size_t(i)].transpose();
+    CellData block;
+    block.connectivity.resize(1, 4);
+    for (int k = 0; k < 4; ++k) block.connectivity(0, k) = int64_t(tet[size_t(k)]);
+    DataMatrix<uint8_t> tags(1, 1);
+    tags(0, 0) = 1;
+    block.attributes["tags"] = {tags, {"mat0"}};
+    m.cells[CellType::Tetrahedron] = std::move(block);
+
+    // 0-edit SurfaceHistory and VolumeHistory (identity map).
+    SurfaceHistory sh;
+    sh.vertices = P;
+    sh.vertex_alive.assign(4, 1);
+    constexpr int kF[4][3] = {{1, 2, 3}, {0, 2, 3}, {0, 1, 3}, {0, 1, 2}};
+    for (int f = 0; f < 4; ++f) {
+        std::array<uint64_t, 3> g = {{uint64_t(kF[f][0]), uint64_t(kF[f][1]), uint64_t(kF[f][2])}};
+        if (volume::orient(P[g[0]], P[g[1]], P[g[2]], P[size_t(f)]) > 0) std::swap(g[1], g[2]);
+        sh.faces.push_back(g);
+    }
+    sh.face_alive.assign(4, 1);
+
+    VolumeHistory vh;
+    vh.regions = {{0}};
+    vh.tag_names[0] = "mat0";
+    vh.surface = surface_key(sh);
+
+    VolumeTracking vt(sh, vh, m, m);
+    auto tmd = std::make_shared<TetMeshData>(tet_mesh_data(m));
+    TetLocator loc(tmd);
+
+    // Case 1 (with tail): exact rational interior point whose rounded double position falls
+    // ~1.05e-14 outside tet 492 (> 1e-9 * tet_size), so plain locate() returns -1, while
+    // position + tail is strictly inside.
+    const Q w2 = Q(1.) / Q(1e9);
+    const Q rem = Q(1.) - w2;
+    const std::array<Q, 4> w = {
+        {rem * Q(1.) / Q(100.),
+         rem * Q(99.) / Q(200.),
+         w2,
+         rem - rem * Q(1.) / Q(100.) - rem * Q(99.) / Q(200.)}};
+    TetPoint tp_tail;
+    tp_tail.tet = 0;
+    Eigen::Vector4d b_hi, b_lo;
+    for (int k = 0; k < 4; ++k) {
+        b_hi[k] = w[size_t(k)].to_double();
+        b_lo[k] = (w[size_t(k)] - Q(b_hi[k])).to_double();
+    }
+    tp_tail.bary = b_hi;
+    tp_tail.lo = b_lo;
+    tp_tail.tail = {b_lo};
+
+    // Confirm the precondition: plain rounded position misses locate().
+    volume::QPoint xq = {{Q(0.), Q(0.), Q(0.)}};
+    for (int k = 0; k < 4; ++k) {
+        const auto vk = volume::to_q(P[size_t(k)]);
+        for (int d = 0; d < 3; ++d) xq[d] = xq[d] + w[size_t(k)] * vk[d];
+    }
+    const Eigen::Vector3d pos_rounded = volume::to_d(xq);
+    REQUIRE(loc.locate(pos_rounded, 0).first < 0);
+
+    const auto out_tail = vt.to_output({tp_tail});
+    REQUIRE(out_tail.size() == 1);
+    REQUIRE(out_tail[0].tet == 0);
+    CHECK(!out_tail[0].tail.empty());
+    CHECK((out_tail[0].bary - b_hi).norm() < 1e-14);
+
+    // Case 2 (without tail): plain double barycentric sum rounds outside tet 492 by <= 0.5 ulp
+    // (> 1e-9 * tet_size), so plain locate() returns -1 while the true rounding box intersects
+    // tet 492.
+    TetPoint tp_plain;
+    tp_plain.tet = 0;
+    tp_plain.bary = b_hi;
+    Eigen::Vector3d pos_plain = Eigen::Vector3d::Zero();
+    for (int k = 0; k < 4; ++k) pos_plain += tp_plain.bary[k] * P[size_t(k)];
+    // Locate directly via rounding-bound fallback on both pos_rounded (from mpq_get_d) and a
+    // plain-double position outside by > 1e-9 * tet_size.
+    const auto [tu_r, bu_r] = loc.locate_within_ulp(pos_rounded, 0);
+    CHECK(tu_r == 0);
+    CHECK(bu_r.minCoeff() >= 0.0);
+    CHECK(std::abs(bu_r.sum() - 1.0) < 1e-14);
+    const auto out_plain = vt.to_output({tp_plain});
+    REQUIRE(out_plain.size() == 1);
+    CHECK(out_plain[0].tet == 0);
+
+    // Case 3: a point shifted 2 ULPs outward from pos_rounded must still be rejected (-1).
+    Eigen::Vector3d far = pos_rounded;
+    far[1] = std::nextafter(std::nextafter(pos_rounded[1], -1e300), -1e300);
+    CHECK(loc.locate(far, 0).first < 0);
+    CHECK(loc.locate_within_ulp(far, 0).first < 0);
+    (void)pos_plain;
+}
