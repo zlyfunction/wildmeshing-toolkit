@@ -415,5 +415,13 @@ std::optional<Positions> bowl(const Tets& T, const Positions& P);
 /// A convex realization of a ball whose boundary holds every vertex but at most the one apex:
 /// Tutte on the boundary sphere, Maxwell-Cremona lift, the apex at the centroid.
 std::optional<Positions> convex(const Tets& T, const Positions& P);
+/// For a collapse of edge (i, j) into j taking Tb to Ta, given a star-shaped embedding Sa of Ta
+/// (with its centre already placed), tries to embed Tb star-shaped by splitting j back into
+/// (i, j): keeping every v != i at Sa's position and placing i at Sa[j] + eps * d. The direction d
+/// is sought by Chebyshev LP so every tet (i, j, a, b) of Tb matches Sa's orientation and every
+/// boundary face (i, j, a) of Tb is visible from Sa's centre; eps is halved until exact checks
+/// (StarPatch::make and exact face visibility) pass. Returns nothing if no valid embedding is
+/// found.
+std::optional<Positions> uncollapse(const Tets& Tb, const StarPatch& Sa, Vid i, Vid j);
 
 } // namespace wmtk::components::tracking::volume

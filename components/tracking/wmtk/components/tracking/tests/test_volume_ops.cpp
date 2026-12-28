@@ -479,6 +479,251 @@ TEST_CASE("volume-map-exact-fallback-on-slanted-outer-face", "[volume_map]")
     }
 }
 
+TEST_CASE("volume-map-uncollapse-fallback-on-two-star-collapse", "[volume_map]")
+{
+    // A 2-material unboxed collapse (15 tets, 14 vertices, modeled on a non-convex outer/interface
+    // intersection edge collapse): vertex 13 has only one triangle on the material interface, so
+    // SurfaceMap expands the collapse across both stars (star_cells == false). On material 0, the
+    // 12-tet pre-collapse union has an empty real kernel, no common vertex (spherical/bowl fail),
+    // and internal chords (convex inverts a tet). Un-collapsing the post-collapse cone embedding
+    // produces a valid star-shaped embedding matching SurfaceMap on every tracked face.
+    using R = wmtk::Rational;
+    const std::vector<Eigen::Vector3d> P0 = {
+        {6.77081, -71.1429, 1.05168},
+        {13.0308, -74.2286, 4.37236},
+        {15.8835, -67.8647, 0.000639457},
+        {12.2292, -70.5427, 7.94003},
+        {16.0428, -70.6134, 4.37236},
+        {17.7677, -67.3704, 7.36618},
+        {20.0222, -70.5563, 3.40346},
+        {24.8799, -63.3477, 0.000639457},
+        {21.9422, -73.9387, 2.01741},
+        {23.8159, -70.8249, 0.000639457},
+        {7.75894, -70.8605, 5.42748},
+        {13.0317, -75.7446, 2.38324},
+        {16.0476, -67.8217, 0.642042},
+        {16.4095, -68.2068, 0.433096},
+    };
+    const std::vector<std::array<size_t, 4>> tets_before = {
+        {0, 2, 12, 11},
+        {0, 10, 11, 12},
+        {10, 1, 11, 12},
+        {10, 1, 12, 3},
+        {2, 11, 13, 12},
+        {1, 11, 12, 13},
+        {1, 3, 13, 12},
+        {1, 3, 4, 13},
+        {3, 4, 13, 12},
+        {3, 4, 12, 5},
+        {4, 5, 13, 12},
+        {4, 5, 6, 13},
+        {5, 6, 13, 7},
+        {6, 8, 13, 9},
+        {6, 7, 9, 13},
+    };
+    const std::vector<int64_t> tags_before = {1, 1, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0};
+    const std::vector<std::array<size_t, 3>> tracked_faces = {
+        {0, 2, 12},
+        {0, 10, 12},
+        {10, 3, 12},
+        {1, 4, 13},
+        {1, 11, 13},
+        {2, 11, 13},
+        {2, 12, 13},
+        {3, 5, 12},
+        {4, 6, 13},
+        {5, 7, 13},
+        {5, 12, 13},
+        {6, 8, 13},
+        {7, 9, 13},
+        {8, 9, 13},
+        {10, 12, 11},
+        {11, 12, 13},
+    };
+
+    history::TrackedSurfaceRecorder srec(
+        tracked_faces,
+        [&](size_t v) { return P0[v]; },
+        [](const std::array<size_t, 3>& f) { return f; });
+    history::VolumeRecorder vrec;
+
+    auto capture_tets = [&](const std::vector<std::array<size_t, 4>>& ts,
+                            const std::vector<int64_t>& tgs) {
+        history::VolumeCapture c;
+        c.tets = ts;
+        for (int64_t tg : tgs) c.tags.push_back({tg});
+        c.vertices.resize(P0.size());
+        for (size_t v = 0; v < P0.size(); ++v) c.vertices[v] = v;
+        c.positions = P0;
+        c.surface = srec.vertex_ids(c.vertices);
+        return c;
+    };
+
+    const history::VolumeCapture before = capture_tets(tets_before, tags_before);
+
+    // Collapse edge (13 -> 12): drop tets containing both 13 and 12, rename 13 -> 12.
+    std::vector<std::array<size_t, 4>> tets_after;
+    std::vector<int64_t> tags_after;
+    for (size_t ti = 0; ti < tets_before.size(); ++ti) {
+        const auto& t = tets_before[ti];
+        const bool has_i = std::find(t.begin(), t.end(), size_t(13)) != t.end();
+        const bool has_j = std::find(t.begin(), t.end(), size_t(12)) != t.end();
+        if (has_i && has_j) continue;
+        auto nt = t;
+        for (size_t& v : nt) {
+            if (v == 13) v = 12;
+        }
+        tets_after.push_back(nt);
+        tags_after.push_back(tags_before[ti]);
+    }
+    history::TrackedSurfaceRecorder::Change ch;
+    ch.kind = history::EditKind::collapse_edge;
+    ch.v = {13, 12};
+    ch.before = tracked_faces;
+    for (const auto& f : tracked_faces) {
+        const bool has_i = std::find(f.begin(), f.end(), size_t(13)) != f.end();
+        const bool has_j = std::find(f.begin(), f.end(), size_t(12)) != f.end();
+        if (has_i && has_j) continue;
+        auto nf = f;
+        for (size_t& v : nf) {
+            if (v == 13) v = 12;
+        }
+        ch.after.push_back(nf);
+    }
+    const auto edits = srec.commit(std::move(ch));
+    vrec.commit(
+        history::VolumeOp::collapse,
+        edits,
+        {13, 12},
+        before,
+        capture_tets(tets_after, tags_after));
+
+    const auto sh = srec.history();
+    history::VolumeHistory vh = vrec.history();
+    vh.surface = history::surface_key(sh);
+
+    const VolumeMap map(sh, vh);
+    map.build_all();
+    const auto st = map.stats();
+    CHECK(st.built == 1);
+    CHECK(st.failed == 0);
+    CHECK(st.surface_not_kept == 0);
+    CHECK(st.fallback_uncollapse == 1);
+    CHECK(st.fallback_pair_uncollapse == 1);
+
+    // Check exact agreement with SurfaceMap(CollapsePatch::removed_star) on every tracked face.
+    SurfaceMapOptions sm_opts;
+    sm_opts.collapse_patch = CollapsePatch::removed_star;
+    const SurfaceMap sm(sh, sm_opts);
+    REQUIRE(sm.build_warnings().total() == 0);
+
+    std::vector<SurfacePoint> spts;
+    std::vector<VolumePoint> vpts;
+    const std::array<std::array<int, 3>, 4> bary_num = {
+        {{{1, 1, 1}}, {{4, 1, 1}}, {{1, 4, 1}}, {{1, 1, 4}}}};
+    const std::array<int, 4> bary_den = {{3, 6, 6, 6}};
+    // Find region(s) adjacent to each tracked face.
+    for (size_t fi = 0; fi < sh.faces.size(); ++fi) {
+        const auto& sf = sh.faces[fi];
+        std::array<Eigen::Vector3d, 3> fc = {
+            {sh.vertices[sf[0]], sh.vertices[sf[1]], sh.vertices[sf[2]]}};
+        // Match sh.faces[fi] to mesh vertex indices via position to find adjacent regions.
+        std::array<size_t, 3> mv;
+        for (int c = 0; c < 3; ++c) {
+            size_t best = 0;
+            double bd = std::numeric_limits<double>::infinity();
+            for (size_t v = 0; v < P0.size(); ++v) {
+                const double d = (P0[v] - fc[c]).norm();
+                if (d < bd) {
+                    bd = d;
+                    best = v;
+                }
+            }
+            REQUIRE(bd == 0.0);
+            mv[c] = best;
+        }
+        std::sort(mv.begin(), mv.end());
+        std::vector<uint32_t> adj_regs;
+        for (size_t ti = 0; ti < tets_before.size(); ++ti) {
+            int cnt = 0;
+            for (size_t v : tets_before[ti]) {
+                if (v == mv[0] || v == mv[1] || v == mv[2]) ++cnt;
+            }
+            if (cnt == 3) {
+                const auto reg = map.region_of({tags_before[ti]});
+                REQUIRE(reg.has_value());
+                adj_regs.push_back(*reg);
+            }
+        }
+        REQUIRE(!adj_regs.empty());
+        for (size_t bi = 0; bi < bary_num.size(); ++bi) {
+            const auto& bn = bary_num[bi];
+            const int bd = bary_den[bi];
+            history::ExactPoint q;
+            for (int d = 0; d < 3; ++d) {
+                q[d] = (R(bn[0]) * R(fc[0][d]) + R(bn[1]) * R(fc[1][d]) + R(bn[2]) * R(fc[2][d])) /
+                       R(bd);
+            }
+            for (uint32_t reg : adj_regs) {
+                spts.push_back(SurfacePoint{
+                    uint64_t(fi),
+                    Eigen::Vector3d(double(bn[0]) / bd, double(bn[1]) / bd, double(bn[2]) / bd)});
+                VolumePoint vp;
+                vp.position = Eigen::Vector3d(q[0].to_double(), q[1].to_double(), q[2].to_double());
+                vp.lo = Eigen::Vector3d(
+                    (q[0] - R(vp.position[0])).to_double(),
+                    (q[1] - R(vp.position[1])).to_double(),
+                    (q[2] - R(vp.position[2])).to_double());
+                vp.tail = {vp.lo};
+                vp.exact = std::make_shared<history::ExactPoint>(q);
+                vp.region = reg;
+                vpts.push_back(vp);
+            }
+        }
+    }
+
+    MapWarnings sm_w;
+    const auto sm_out = sm.to_output(spts, &sm_w);
+    CHECK(sm_w.total() == 0);
+    const auto vm_out = map.to_output(vpts);
+    CHECK(map.stats().uncertified == 0);
+
+    history::Replay rp(sh);
+    for (const auto& ed : sh.edits) rp.apply(ed);
+    for (size_t k = 0; k < spts.size(); ++k) {
+        REQUIRE(sm_out[k].face < rp.faces().size());
+        const auto& of = rp.faces()[sm_out[k].face];
+        const Eigen::Vector3d sm_pos = sm_out[k].bary[0] * rp.vertices()[of[0]] +
+                                       sm_out[k].bary[1] * rp.vertices()[of[1]] +
+                                       sm_out[k].bary[2] * rp.vertices()[of[2]];
+        CHECK((vm_out[k].position - sm_pos).norm() < 1e-13);
+    }
+    const auto vm_back = map.to_input(vm_out);
+    CHECK(map.stats().uncertified == 0);
+    for (size_t k = 0; k < vpts.size(); ++k) {
+        CHECK((vm_back[k].position - vpts[k].position).norm() < 1e-13);
+    }
+
+    // Check interior points in both regions (mat 0 and mat 1) round-trip cleanly and keep region.
+    std::vector<VolumePoint> ipts;
+    for (size_t ti = 0; ti < tets_before.size(); ++ti) {
+        const auto& t = tets_before[ti];
+        const Eigen::Vector3d c = 0.25 * (P0[t[0]] + P0[t[1]] + P0[t[2]] + P0[t[3]]);
+        VolumePoint vp;
+        vp.position = c;
+        vp.region = *map.region_of({tags_before[ti]});
+        ipts.push_back(vp);
+    }
+    const auto i_out = map.to_output(ipts);
+    CHECK(map.stats().uncertified == 0);
+    const auto i_back = map.to_input(i_out);
+    CHECK(map.stats().uncertified == 0);
+    for (size_t k = 0; k < ipts.size(); ++k) {
+        CHECK(i_out[k].region == ipts[k].region);
+        CHECK((i_back[k].position - ipts[k].position).norm() < 1e-13);
+    }
+}
+
 TEST_CASE("volume-map-exact-input-without-tail-starts-at-level-1", "[volume_map]")
 {
     // A caller passing VolumePoint::exact with an empty tail on a slanted outer face must start at
@@ -568,8 +813,6 @@ TEST_CASE("volume-map-exact-input-without-tail-starts-at-level-1", "[volume_map]
     size_t n_exact = 0;
     for (size_t i = 0; i < out.size(); ++i) {
         if (out[i].exact) ++n_exact;
-        // The stored output (exact if kept, else position + tail) must stay on/inside the tet
-        // face (0, 1, 2) rather than escaping into vacuum at level 0.
         const history::ExactPoint y = exact_of_pt(out[i]);
         const R s3 = orient3d_q(Pout[0], Pout[1], Pout[2], y);
         CHECK((s3 * vol).get_sign() >= 0);

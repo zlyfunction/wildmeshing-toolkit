@@ -2156,4 +2156,95 @@ std::optional<Positions> convex(const Tets& T, const Positions& P)
     return out;
 }
 
+std::optional<Positions> uncollapse(const Tets& Tb, const StarPatch& Sa, const Vid i, const Vid j)
+{
+    if (Tb.empty() || Sa.tets().empty() || Sa.off_doubles() || !Sa.centre_is_double()) {
+        return std::nullopt;
+    }
+    const Positions& Qa = Sa.positions();
+    if (Qa.size() <= j) return std::nullopt;
+    const Tet& t_ref = Sa.tets()[0];
+    const int sgn = orient(Qa[t_ref[0]], Qa[t_ref[1]], Qa[t_ref[2]], Qa[t_ref[3]]);
+    if (sgn == 0) return std::nullopt;
+    const auto B = boundary(Tb);
+    if (!B) return std::nullopt;
+
+    const Eigen::Vector3d pj = Qa[j];
+    const Eigen::Vector3d c = Sa.centre();
+    const Eigen::Vector3d w = c - pj;
+
+    // Linear half-spaces N_k . d < 0 on the split direction d (Qb[i] = pj + eps * d):
+    // 1. Every tet (i, j, a, b) of Tb must match Sa's orientation sign `sgn`.
+    // 2. Every boundary face (i, j, a) of Tb must be seen from Sa's centre c (c on the same side
+    //    of plane (j, i, a) as the opposite interior vertex b of its incident tet).
+    std::vector<Eigen::Vector3d> N;
+    std::vector<double> rhs;
+    const auto push_constraint = [&](const Eigen::Vector3d& n) -> bool {
+        const double l = n.norm();
+        if (!std::isfinite(l) || !(l > 0)) return false;
+        N.push_back(n / l);
+        rhs.push_back(0.0);
+        return true;
+    };
+    for (const Tet& t : Tb) {
+        if (!contains(t, i) || !contains(t, j)) continue;
+        int pos_i = -1, pos_j = -1;
+        std::array<int, 2> rest{{-1, -1}};
+        int nr = 0;
+        for (int k = 0; k < 4; ++k) {
+            if (t[k] == i) {
+                pos_i = k;
+            } else if (t[k] == j) {
+                pos_j = k;
+            } else {
+                rest[nr++] = k;
+            }
+        }
+        if (pos_i < 0 || pos_j < 0 || nr != 2) return std::nullopt;
+        const std::array<int, 4> perm{{pos_j, pos_i, rest[0], rest[1]}};
+        int inv = 0;
+        for (int a = 0; a < 4; ++a) {
+            for (int b = a + 1; b < 4; ++b) {
+                if (perm[a] > perm[b]) ++inv;
+            }
+        }
+        const int s_ab = (inv % 2 == 0) ? sgn : -sgn;
+        const Vid va = t[rest[0]], vb = t[rest[1]];
+        if (Qa.size() <= va || Qa.size() <= vb) return std::nullopt;
+        const Eigen::Vector3d u = Qa[va] - pj;
+        const Eigen::Vector3d v = Qa[vb] - pj;
+        if (!push_constraint((-double(s_ab)) * u.cross(v))) return std::nullopt;
+        if (B->count(sorted(Tri{{i, j, va}}))) {
+            if (!push_constraint((-double(s_ab)) * u.cross(w))) return std::nullopt;
+        }
+        if (B->count(sorted(Tri{{i, j, vb}}))) {
+            if (!push_constraint((double(s_ab)) * v.cross(w))) return std::nullopt;
+        }
+    }
+    if (N.empty()) return std::nullopt;
+
+    const auto sol = chebyshev(N, rhs, Eigen::Vector3d::Zero(), 1.0, 1.0);
+    if (!sol || !(sol->second > 0)) return std::nullopt;
+    const double dn = sol->first.norm();
+    if (!std::isfinite(dn) || !(dn > 0)) return std::nullopt;
+    const Eigen::Vector3d d = sol->first / dn;
+
+    const double scale = Sa.scale();
+    if (!std::isfinite(scale) || !(scale > 0)) return std::nullopt;
+    std::optional<Positions> fallback_any_centre;
+    for (int step = 0; step < 60; ++step) {
+        const double eps = std::ldexp(scale, -step - 1);
+        if (!(eps > 0)) break;
+        Positions Qb = Qa;
+        if (Qb.size() <= i) Qb.resize(size_t(i) + 1, Eigen::Vector3d::Zero());
+        Qb[i] = pj + eps * d;
+        auto Sb = StarPatch::make(Tb, Qb);
+        if (!Sb) continue;
+        // Prefer an embedding where Sa's own centre sees every boundary face of Tb exactly.
+        if (Sb->set_centre(c)) return Qb;
+        if (!fallback_any_centre && place_centre(*Sb)) fallback_any_centre = std::move(Qb);
+    }
+    return fallback_any_centre;
+}
+
 } // namespace wmtk::components::tracking::volume

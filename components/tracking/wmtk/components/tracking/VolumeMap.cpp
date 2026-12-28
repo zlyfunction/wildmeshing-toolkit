@@ -1096,6 +1096,7 @@ struct RadialPair : Pair
     /// a rounding), it is evaluated exactly: the point at its patch's exact positions, its
     /// exit, the crossing and the tet it lands in exactly, its coordinates rounded once.
     bool doubles = true;
+    uint8_t fb_b = 0, fb_a = 0; // 0=real, 1=spherical, 2=bowl, 3=convex, 4=uncollapse
 
     bool has(const Tet& t, const bool forward) const override
     {
@@ -2562,7 +2563,8 @@ private:
 
     // ------------------------------------------------------------------ embeddings
     /// A star-shaped embedding of T: its real geometry P if that is one, else a fallback.
-    std::shared_ptr<StarPatch> embed(const Tets& T, const Positions& P, bool force, bool& real)
+    std::shared_ptr<StarPatch>
+    embed(const Tets& T, const Positions& P, bool force, bool& real, uint8_t& fb_kind)
     {
         if (!force) {
             // the real geometry, exactly where the history holds exact positions, however thin
@@ -2570,19 +2572,77 @@ private:
             if (auto S = StarPatch::make(T, P, twin(P))) {
                 if (place_centre(*S)) {
                     real = true;
+                    fb_kind = 0;
                     return std::make_shared<StarPatch>(std::move(*S));
                 }
             }
         }
         real = false;
-        if (auto S = spherical_patch(T, P)) return S;
-        for (const auto& Q : {bowl(T, P), convex(T, P)}) {
-            if (!Q) continue;
+        if (auto S = spherical_patch(T, P)) {
+            fb_kind = 1;
+            return S;
+        }
+        if (const auto Q = bowl(T, P)) {
             if (auto S = StarPatch::make(T, *Q)) {
-                if (place_centre(*S)) return std::make_shared<StarPatch>(std::move(*S));
+                if (place_centre(*S)) {
+                    fb_kind = 2;
+                    return std::make_shared<StarPatch>(std::move(*S));
+                }
+            }
+        }
+        if (const auto Q = convex(T, P)) {
+            if (auto S = StarPatch::make(T, *Q)) {
+                if (place_centre(*S)) {
+                    fb_kind = 3;
+                    return std::make_shared<StarPatch>(std::move(*S));
+                }
             }
         }
         throw Fail("no star-shaped embedding");
+    }
+    /// Tries to embed a collapse pair (Tb -> Ta, collapsing i into j) by un-collapsing a
+    /// star-shaped embedding of Ta back to Tb. Only called after all direct embeddings of Tb fail.
+    bool embed_uncollapse(
+        const Tets& Tb,
+        const Tets& Ta,
+        const Positions& Pa,
+        const Vid i,
+        const Vid j,
+        std::shared_ptr<StarPatch>& Sb_out,
+        std::shared_ptr<StarPatch>& Sa_out,
+        bool& ra_out,
+        uint8_t& fb_a_out)
+    {
+        auto try_sa = [&](std::shared_ptr<StarPatch> Sa, const uint8_t kind_a) -> bool {
+            if (!Sa) return false;
+            const auto Qb = uncollapse(Tb, *Sa, i, j);
+            if (!Qb) return false;
+            auto Sb = StarPatch::make(Tb, *Qb);
+            if (!Sb) return false;
+            if (!Sb->set_centre(Sa->centre()) && !place_centre(*Sb)) return false;
+            Sb_out = std::make_shared<StarPatch>(std::move(*Sb));
+            Sa_out = std::move(Sa);
+            ra_out = (kind_a == 0);
+            fb_a_out = kind_a;
+            return true;
+        };
+        if (auto S = StarPatch::make(Ta, Pa, twin(Pa))) {
+            if (place_centre(*S) && !S->off_doubles() && S->centre_is_double()) {
+                if (try_sa(std::make_shared<StarPatch>(std::move(*S)), 0)) return true;
+            }
+        }
+        if (try_sa(spherical_patch(Ta, Pa), 1)) return true;
+        if (const auto Q = bowl(Ta, Pa)) {
+            if (auto S = StarPatch::make(Ta, *Q); S && place_centre(*S)) {
+                if (try_sa(std::make_shared<StarPatch>(std::move(*S)), 2)) return true;
+            }
+        }
+        if (const auto Q = convex(Ta, Pa)) {
+            if (auto S = StarPatch::make(Ta, *Q); S && place_centre(*S)) {
+                if (try_sa(std::make_shared<StarPatch>(std::move(*S)), 3)) return true;
+            }
+        }
+        return false;
     }
     std::shared_ptr<StarPatch> spherical_patch(const Tets& T, const Positions& P)
     {
@@ -2632,6 +2692,38 @@ private:
         }
         return true;
     }
+    void finalize_pair(std::unique_ptr<RadialPair> p, const uint8_t fb_b, const uint8_t fb_a)
+    {
+        p->fb_b = fb_b;
+        p->fb_a = fb_a;
+        p->doubles = doubles_ok(*p->Sb, *p->Sa);
+        if (!p->doubles) ++m_stats.exact_pairs;
+        ++(p->real ? m_stats.real_pairs : m_stats.fallback_pairs);
+        if (!p->real) {
+            auto bump_side = [&](const uint8_t k) {
+                if (k == 1)
+                    ++m_stats.fallback_spherical;
+                else if (k == 2)
+                    ++m_stats.fallback_bowl;
+                else if (k == 3)
+                    ++m_stats.fallback_convex;
+                else if (k == 4)
+                    ++m_stats.fallback_uncollapse;
+            };
+            bump_side(fb_b);
+            bump_side(fb_a);
+            const uint8_t worst = std::max(fb_b, fb_a);
+            if (worst == 1)
+                ++m_stats.fallback_pair_spherical;
+            else if (worst == 2)
+                ++m_stats.fallback_pair_bowl;
+            else if (worst == 3)
+                ++m_stats.fallback_pair_convex;
+            else if (worst == 4)
+                ++m_stats.fallback_pair_uncollapse;
+        }
+        m_op->pairs.push_back(std::move(p));
+    }
     void add(
         const std::string& kind,
         const Tets& Tb,
@@ -2647,14 +2739,19 @@ private:
         p->fixed = fixed;
         p->cap = std::move(cap);
         bool rb = false, ra = false;
-        p->Sb = embed(Tb, Pb, force, rb);
-        p->Sa = embed(Ta, Pa, force, ra);
+        uint8_t fb_b = 0, fb_a = 0;
+        p->Sb = embed(Tb, Pb, force, rb, fb_b);
+        p->Sa = embed(Ta, Pa, force, ra, fb_a);
         if (keys(Tb) == keys(Ta) && !(rb && ra)) {
             // One triangulation before and after (a move): one embedding serves both, a real
             // one if either side is star-shaped; outside the cap's cone a point then follows
             // its tet's affine map, whatever the embedding.
-            if (!rb && ra) p->Sb = p->Sa;
+            if (!rb && ra) {
+                p->Sb = p->Sa;
+                fb_b = fb_a;
+            }
             p->Sa = p->Sb;
+            fb_a = fb_b;
             p->real = rb || ra;
         } else {
             if (rb && ra) {
@@ -2665,10 +2762,28 @@ private:
             }
             p->real = rb && ra;
         }
-        p->doubles = doubles_ok(*p->Sb, *p->Sa);
-        if (!p->doubles) ++m_stats.exact_pairs;
-        ++(p->real ? m_stats.real_pairs : m_stats.fallback_pairs);
-        m_op->pairs.push_back(std::move(p));
+        finalize_pair(std::move(p), fb_b, fb_a);
+    }
+    bool add_uncollapse(
+        const std::string& kind,
+        const Tets& Tb,
+        const Tets& Ta,
+        const Faces& fixed,
+        const Positions& Pa,
+        CapFn cap,
+        const Vid i,
+        const Vid j)
+    {
+        auto p = std::make_unique<RadialPair>();
+        p->kind = kind;
+        p->fixed = fixed;
+        p->cap = std::move(cap);
+        bool ra = false;
+        uint8_t fb_a = 0;
+        if (!embed_uncollapse(Tb, Ta, Pa, i, j, p->Sb, p->Sa, ra, fb_a)) return false;
+        p->real = false;
+        finalize_pair(std::move(p), 4, fb_a);
+        return true;
     }
 
     // ------------------------------------------------------------------ cap maps
@@ -3050,9 +3165,32 @@ private:
     void drop_pairs()
     {
         for (const auto& p : m_op->pairs) {
-            if (dynamic_cast<const RadialPair*>(p.get())) {
+            if (const auto* rp = dynamic_cast<const RadialPair*>(p.get())) {
                 --(p->real ? m_stats.real_pairs : m_stats.fallback_pairs);
-                if (!static_cast<const RadialPair*>(p.get())->doubles) --m_stats.exact_pairs;
+                if (!p->real) {
+                    auto unbump = [&](const uint8_t k) {
+                        if (k == 1)
+                            --m_stats.fallback_spherical;
+                        else if (k == 2)
+                            --m_stats.fallback_bowl;
+                        else if (k == 3)
+                            --m_stats.fallback_convex;
+                        else if (k == 4)
+                            --m_stats.fallback_uncollapse;
+                    };
+                    unbump(rp->fb_b);
+                    unbump(rp->fb_a);
+                    const uint8_t worst = std::max(rp->fb_b, rp->fb_a);
+                    if (worst == 1)
+                        --m_stats.fallback_pair_spherical;
+                    else if (worst == 2)
+                        --m_stats.fallback_pair_bowl;
+                    else if (worst == 3)
+                        --m_stats.fallback_pair_convex;
+                    else if (worst == 4)
+                        --m_stats.fallback_pair_uncollapse;
+                }
+                if (!rp->doubles) --m_stats.exact_pairs;
             }
         }
         m_op->pairs.clear();
@@ -3464,7 +3602,30 @@ private:
                 break;
             }
             if (done) continue;
-            if (!star_cells) throw Fail("collapse: a side no pair over both stars maps");
+            if (!star_cells) {
+                // Only after all existing constructions fail over both stars, try un-collapsing a
+                // star-shaped embedding of the collapsed patch back to the pre-collapse patch.
+                for (const Candidate& c : candidates) {
+                    if (c.real_only || c.kind == "atlas" || c.kind == "vanishing side") continue;
+                    if (std::any_of(c.before.begin(), c.before.end(), [&](const Tet& t) {
+                            return covered.count(sorted(t)) > 0;
+                        })) {
+                        continue;
+                    }
+                    const auto Na = collapse(c.before, i, j);
+                    if (!Na || !make_pair(c.kind, c.before, *Na, m_surf_b, sa)) continue;
+                    const volume::Faces Bb = *boundary(c.before), Ba = *boundary(*Na);
+                    const volume::Faces cb = intersect(Bb, capB), ca = intersect(Ba, capA);
+                    if (minus(Bb, cb) != minus(Ba, ca)) continue;
+                    if (add_uncollapse(c.kind, c.before, *Na, minus(Bb, cb), Pa, cell, i, j)) {
+                        for (const Tet& t : c.before) covered.insert(sorted(t));
+                        done = true;
+                        break;
+                    }
+                }
+                if (done) continue;
+                throw Fail("collapse: a side no pair over both stars maps");
+            }
             if (!dec) {
                 std::string why;
                 dec = decompose_collapse(m_K, i, j, m_surf_b, m_n, &why);
@@ -4020,6 +4181,14 @@ void add(VolumeMapStats& to, const VolumeMapStats& from)
     for (const auto& [why, n] : from.failures) to.failures[why] += n;
     to.real_pairs += from.real_pairs;
     to.fallback_pairs += from.fallback_pairs;
+    to.fallback_spherical += from.fallback_spherical;
+    to.fallback_bowl += from.fallback_bowl;
+    to.fallback_convex += from.fallback_convex;
+    to.fallback_uncollapse += from.fallback_uncollapse;
+    to.fallback_pair_spherical += from.fallback_pair_spherical;
+    to.fallback_pair_bowl += from.fallback_pair_bowl;
+    to.fallback_pair_convex += from.fallback_pair_convex;
+    to.fallback_pair_uncollapse += from.fallback_pair_uncollapse;
     to.exact_pairs += from.exact_pairs;
     to.two_centres += from.two_centres;
     to.decompositions += from.decompositions;

@@ -158,6 +158,11 @@ struct VolumeMapStats
     std::map<std::string, size_t> failures;
     /// Patch pairs mapped on their real geometry, and on a fallback embedding.
     size_t real_pairs = 0, fallback_pairs = 0;
+    /// Breakdown of fallback embeddings used (per patch-side and per pair):
+    /// 1=spherical, 2=bowl, 3=convex, 4=uncollapse.
+    size_t fallback_spherical = 0, fallback_bowl = 0, fallback_convex = 0, fallback_uncollapse = 0;
+    size_t fallback_pair_spherical = 0, fallback_pair_bowl = 0, fallback_pair_convex = 0,
+           fallback_pair_uncollapse = 0;
     /// Pairs evaluated exactly: a patch off the doubles, a centre no double is, or a tet or cone
     /// too thin for doubles (RadialPair::doubles).
     size_t exact_pairs = 0;

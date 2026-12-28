@@ -57,6 +57,19 @@ void log_stats(const VolumeMap& map)
         s.exact_pairs,
         s.two_centres,
         s.decompositions);
+    if (s.fallback_pairs > 0) {
+        logger().info(
+            "fallback breakdown -- sides (spherical {}, bowl {}, convex {}, uncollapse {}), "
+            "pairs (spherical {}, bowl {}, convex {}, uncollapse {})",
+            s.fallback_spherical,
+            s.fallback_bowl,
+            s.fallback_convex,
+            s.fallback_uncollapse,
+            s.fallback_pair_spherical,
+            s.fallback_pair_bowl,
+            s.fallback_pair_convex,
+            s.fallback_pair_uncollapse);
+    }
     if (s.tailed + s.uncertified > 0) {
         logger().info(
             "points stored with further terms to map back to where they came from: {} (at most "
