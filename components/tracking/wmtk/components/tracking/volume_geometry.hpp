@@ -397,6 +397,11 @@ bool place_centre(StarPatch& S, bool* thin = nullptr);
 /// False (both centres as they were) if none.
 bool common_centre(StarPatch& a, StarPatch& b, const std::vector<Vid>& vertices = {});
 
+/// Exact winding number of S's outward boundary around its centre (computed in exact rationals
+/// by counting boundary triangles pierced by a ray strictly inside the first boundary face;
+/// 0 if S has no boundary faces or any boundary face is degenerate/flipped relative to the centre).
+int boundary_winding(const StarPatch& S);
+
 /**
  * @brief A fallback embedding of a cone from a boundary apex c: every vertex keeps its distance
  * from c, and its direction from c is laid out again, on the sphere, so the cone is

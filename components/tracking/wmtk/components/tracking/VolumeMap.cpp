@@ -2578,25 +2578,17 @@ private:
             }
         }
         real = false;
-        if (auto S = spherical_patch(T, P)) {
+        if (auto S = fallback_patch(T, spherical(T, P))) {
             fb_kind = 1;
             return S;
         }
-        if (const auto Q = bowl(T, P)) {
-            if (auto S = StarPatch::make(T, *Q)) {
-                if (place_centre(*S)) {
-                    fb_kind = 2;
-                    return std::make_shared<StarPatch>(std::move(*S));
-                }
-            }
+        if (auto S = fallback_patch(T, bowl(T, P))) {
+            fb_kind = 2;
+            return S;
         }
-        if (const auto Q = convex(T, P)) {
-            if (auto S = StarPatch::make(T, *Q)) {
-                if (place_centre(*S)) {
-                    fb_kind = 3;
-                    return std::make_shared<StarPatch>(std::move(*S));
-                }
-            }
+        if (auto S = fallback_patch(T, convex(T, P))) {
+            fb_kind = 3;
+            return S;
         }
         throw Fail("no star-shaped embedding");
     }
@@ -2620,6 +2612,7 @@ private:
             auto Sb = StarPatch::make(Tb, *Qb);
             if (!Sb) return false;
             if (!Sb->set_centre(Sa->centre()) && !place_centre(*Sb)) return false;
+            if (boundary_winding(*Sb) != 1) return false;
             Sb_out = std::make_shared<StarPatch>(std::move(*Sb));
             Sa_out = std::move(Sa);
             ra_out = (kind_a == 0);
@@ -2627,30 +2620,23 @@ private:
             return true;
         };
         if (auto S = StarPatch::make(Ta, Pa, twin(Pa))) {
-            if (place_centre(*S) && !S->off_doubles() && S->centre_is_double()) {
+            if (place_centre(*S) && !S->off_doubles() && S->centre_is_double() &&
+                boundary_winding(*S) == 1) {
                 if (try_sa(std::make_shared<StarPatch>(std::move(*S)), 0)) return true;
             }
         }
-        if (try_sa(spherical_patch(Ta, Pa), 1)) return true;
-        if (const auto Q = bowl(Ta, Pa)) {
-            if (auto S = StarPatch::make(Ta, *Q); S && place_centre(*S)) {
-                if (try_sa(std::make_shared<StarPatch>(std::move(*S)), 2)) return true;
-            }
-        }
-        if (const auto Q = convex(Ta, Pa)) {
-            if (auto S = StarPatch::make(Ta, *Q); S && place_centre(*S)) {
-                if (try_sa(std::make_shared<StarPatch>(std::move(*S)), 3)) return true;
-            }
-        }
+        if (try_sa(fallback_patch(Ta, spherical(Ta, Pa)), 1)) return true;
+        if (try_sa(fallback_patch(Ta, bowl(Ta, Pa)), 2)) return true;
+        if (try_sa(fallback_patch(Ta, convex(Ta, Pa)), 3)) return true;
         return false;
     }
-    std::shared_ptr<StarPatch> spherical_patch(const Tets& T, const Positions& P)
+    std::shared_ptr<StarPatch> fallback_patch(const Tets& T, const std::optional<Positions>& Q)
     {
-        const auto Q = spherical(T, P);
         if (!Q) return nullptr;
         auto S = StarPatch::make(T, *Q);
         if (!S) return nullptr;
         if (!place_centre(*S)) return nullptr;
+        if (boundary_winding(*S) != 1) return nullptr;
         return std::make_shared<StarPatch>(std::move(*S));
     }
     bool real_ok(const Tets& Tb, const Tets& Ta, const Positions& Pb, const Positions& Pa) const

@@ -1769,7 +1769,59 @@ TEST_CASE("volume-spherical-fallback", "[volume_map]")
     const auto c = centre_of(*S);
     REQUIRE(c);
     CHECK(S->sees_all(*c));
+    auto Sc = *S;
+    REQUIRE(place_centre(Sc));
+    CHECK(boundary_winding(Sc) == 1);
     CHECK((*Q)[0] == P[0]); // the apex stays
+}
+
+TEST_CASE("volume-spherical-winding-twice-rejected", "[volume_map]")
+{
+    // A 6-sector cone whose boundary winds twice (4*pi) around its axis: every tet has strictly
+    // positive volume, StarPatch::make() succeeds, and sees_all() passes from an interior centre,
+    // yet the boundary self-intersects with winding number 2. boundary_winding() must detect this
+    // (returning 2 != 1), while spherical() and bowl() produce valid winding-1 embeddings.
+    using namespace volume;
+    Positions P;
+    P.push_back(Eigen::Vector3d(0.0, 0.0, 0.0)); // 0: boundary apex
+    P.push_back(Eigen::Vector3d(0.0, 0.0, 1.5)); // 1: interior link vertex
+    for (int k = 0; k < 6; ++k) {
+        const double theta = 4.0 * M_PI * k / 6.0;
+        const double r = 1.0 + 0.05 * k;
+        P.push_back(Eigen::Vector3d(r * std::cos(theta), r * std::sin(theta), 1.0));
+    }
+    Tets T;
+    for (int k = 0; k < 6; ++k) {
+        const Vid a = Vid(2 + k), b = Vid(2 + (k + 1) % 6);
+        T.push_back({{0, 1, a, b}});
+    }
+
+    auto S = StarPatch::make(T, P);
+    REQUIRE(S);
+    REQUIRE(place_centre(*S));
+    CHECK(S->sees_all(S->centre()));
+    CHECK(boundary_winding(*S) == 2);
+
+    const auto Q_sph = spherical(T, P);
+    REQUIRE(Q_sph);
+    auto S_sph = StarPatch::make(T, *Q_sph);
+    REQUIRE(S_sph);
+    REQUIRE(place_centre(*S_sph));
+    CHECK(boundary_winding(*S_sph) == 1);
+
+    const auto Q_bowl = bowl(T, P);
+    REQUIRE(Q_bowl);
+    auto S_bowl = StarPatch::make(T, *Q_bowl);
+    REQUIRE(S_bowl);
+    REQUIRE(place_centre(*S_bowl));
+    CHECK(boundary_winding(*S_bowl) == 1);
+
+    const auto Q_conv = convex(T, P);
+    REQUIRE(Q_conv);
+    auto S_conv = StarPatch::make(T, *Q_conv);
+    REQUIRE(S_conv);
+    REQUIRE(place_centre(*S_conv));
+    CHECK(boundary_winding(*S_conv) == 1);
 }
 
 TEST_CASE("volume-map-preserves-more-than-four-tail-terms", "[volume_map]")

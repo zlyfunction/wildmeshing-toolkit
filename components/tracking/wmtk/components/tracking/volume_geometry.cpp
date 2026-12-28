@@ -1717,6 +1717,11 @@ double orient2(const Eigen::Vector2d& a, const Eigen::Vector2d& b, const Eigen::
     return (b - a).x() * (c - a).y() - (b - a).y() * (c - a).x();
 }
 
+bool positive2(const Eigen::Vector2d& a, const Eigen::Vector2d& b, const Eigen::Vector2d& c)
+{
+    return utils::predicates::orient2d(a, b, c) == utils::predicates::Orientation::POSITIVE;
+}
+
 /// L-BFGS, the line search refusing steps `valid` rejects: minimises f from x.
 void lbfgs(
     Eigen::VectorXd& x,
@@ -1780,6 +1785,66 @@ void lbfgs(
 }
 
 } // namespace
+
+int boundary_winding(const StarPatch& S)
+{
+    const auto& faces = S.oriented_faces();
+    if (faces.empty()) return 0;
+    const QPoint& sq = S.exact_centre();
+    const auto rel = [&](const Vid v) -> QPoint {
+        const QPoint q = S.exact(v);
+        return {{q[0] - sq[0], q[1] - sq[1], q[2] - sq[2]}};
+    };
+    const auto det3 = [](const QPoint& a, const QPoint& b, const QPoint& c) -> wmtk::Rational {
+        return a[0] * (b[1] * c[2] - b[2] * c[1]) - a[1] * (b[0] * c[2] - b[2] * c[0]) +
+               a[2] * (b[0] * c[1] - b[1] * c[0]);
+    };
+
+    std::vector<std::array<QPoint, 3>> F;
+    F.reserve(faces.size());
+    int sgn = 0;
+    for (const Tri& g : faces) {
+        std::array<QPoint, 3> tri = {{rel(g[0]), rel(g[1]), rel(g[2])}};
+        const int s = det3(tri[0], tri[1], tri[2]).get_sign();
+        if (s == 0) return 0;
+        if (sgn == 0)
+            sgn = s;
+        else if (s != sgn)
+            return 0;
+        F.push_back(std::move(tri));
+    }
+
+    // Because every boundary face has strict sign `sgn` around `sq`, the radial projection onto
+    // S^2 is a local orientation-preserving homeomorphism everywhere, so any ray from `sq`
+    // avoiding all boundary edge planes pierces the exact integer winding number of faces.
+    // The quadratic ray family (1, k, k*k + 1) inside F[0] hits each edge plane at most twice.
+    const size_t max_k = 6 * F.size() + 3;
+    for (size_t k = 1; k <= max_k; ++k) {
+        const wmtk::Rational w0(1), w1(static_cast<int64_t>(k)),
+            w2(static_cast<int64_t>(k * k + 1));
+        QPoint d;
+        for (int c = 0; c < 3; ++c) {
+            d[c] = w0 * F[0][0][c] + w1 * F[0][1][c] + w2 * F[0][2][c];
+        }
+        int hits = 0;
+        bool grazed = false;
+        for (const auto& tri : F) {
+            const int s0 = det3(d, tri[1], tri[2]).get_sign() * sgn;
+            if (s0 < 0) continue;
+            const int s1 = det3(tri[0], d, tri[2]).get_sign() * sgn;
+            if (s1 < 0) continue;
+            const int s2 = det3(tri[0], tri[1], d).get_sign() * sgn;
+            if (s2 < 0) continue;
+            if (s0 == 0 || s1 == 0 || s2 == 0) {
+                grazed = true;
+                break;
+            }
+            ++hits;
+        }
+        if (!grazed) return sgn * hits;
+    }
+    return 0;
+}
 
 std::optional<Positions> spherical(const Tets& T, const Positions& P, const double fat)
 {
@@ -1882,6 +1947,7 @@ std::optional<Positions> spherical(const Tets& T, const Positions& P, const doub
             edges.insert({{std::min(a, b), std::max(a, b)}});
         }
     }
+    if (long(vs.size()) - long(edges.size()) + long(L.size()) != 1) return std::nullopt;
     const auto p2 = tutte(std::set<Vid>(vs.begin(), vs.end()), edges, fixed);
     // layout vertices: 0..n-1 the link's, n the origin
     std::vector<Eigen::Vector2d> x(n + 1, Eigen::Vector2d::Zero());
@@ -1970,12 +2036,15 @@ std::optional<Positions> spherical(const Tets& T, const Positions& P, const doub
     const auto valid2d = [&](const Eigen::VectorXd& z) {
         const auto p = [&](int k) { return Eigen::Vector2d(z[3 * k], z[3 * k + 1]); };
         for (const auto& t : LI) {
-            if (!(orient2(p(t[0]), p(t[1]), p(t[2])) > 0)) return false;
+            if (!positive2(p(t[0]), p(t[1]), p(t[2]))) return false;
         }
+        int winding = 0;
         for (const auto& [a, b] : out) {
-            if (!(orient2(Eigen::Vector2d::Zero(), p(ix[a]), p(ix[b])) > 0)) return false;
+            const Eigen::Vector2d pa = p(ix[a]), pb = p(ix[b]);
+            if (!positive2(Eigen::Vector2d::Zero(), pa, pb)) return false;
+            if (pa.y() <= 0 && pb.y() > 0) ++winding;
         }
-        return true;
+        return winding == 1;
     };
     std::vector<SlimElement> fan(elements.end() - long(out.size()), elements.end());
     Eigen::VectorXd z(3 * n);
@@ -2053,6 +2122,7 @@ std::optional<Positions> spherical(const Tets& T, const Positions& P, const doub
         lbfgs(z, energy, valid2d, first_step, 2000);
         if (!valid2d(z)) z = z0;
     }
+    if (!valid2d(z)) return std::nullopt;
     std::vector<Eigen::Vector3d> Y, Uq;
     std::vector<double> nw;
     lifted(z, Y, Uq, nw);
