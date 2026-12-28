@@ -4814,24 +4814,29 @@ std::vector<VolumePoint> VolumeMap::map(std::vector<VolumePoint> pts, const bool
     const auto K = [](const size_t L) { return L == 0 ? size_t(0) : L + 1; };
     const size_t min_level =
         (m_options.certify && m_options.source_accuracy < 0x1p-51) ? size_t(1) : size_t(0);
+    constexpr size_t kMostTerms = 8;
     std::vector<size_t> level(pts.size(), 0);
-    std::vector<size_t> as_first(pts.size(), 0);
+    std::vector<size_t> max_level(pts.size(), kMostTerms);
+    std::vector<size_t> prec_lo(pts.size(), 0);
     for (size_t n = 0; n < pts.size(); ++n) {
         const size_t given =
             pts[n].exact ? std::max<size_t>(1, pts[n].tail.size()) : pts[n].tail.size();
         level[n] = m_options.certify ? std::max(min_level, given) : given;
-        as_first[n] = K(level[n]);
+        max_level[n] = std::max(kMostTerms, given);
+        prec_lo[n] = K(level[n]);
     }
-    std::vector<std::optional<ExactPoint>> fin;
-    std::vector<VolumePoint> out =
-        map_once(pts, forward, fin, true, m_options.certify ? &as_first : nullptr);
-    for (size_t n = 0; n < out.size(); ++n) {
-        if (fin[n]) store(*fin[n], level[n], out[n]);
+    if (!m_options.certify) {
+        std::vector<std::optional<ExactPoint>> fin;
+        std::vector<VolumePoint> out = map_once(pts, forward, fin, true, nullptr);
+        for (size_t n = 0; n < out.size(); ++n) {
+            if (fin[n]) store(*fin[n], level[n], out[n]);
+        }
+        return with_lo(out);
     }
-    if (!m_options.certify) return with_lo(out);
-    // Checked by mapping the stored point back: one that does not return to the point it
-    // started as, to source_accuracy of the diagonal, is mapped again a level more precisely
-    // and stored with a term more.
+    // Certified mode: evaluate each point at adjacent precision levels L and L + 1 and require
+    // both target-space agreement (||y_{L+1} - y_L|| <= acc), storage rounding within acc / 2,
+    // and source-space round-trip accuracy (checked at K(L) and K(L + 1)) before accepting the
+    // higher-level result y_{L+1}.
     const double diagonal = (m_grid_hi - m_grid_lo).stableNorm();
     const double acc_d = m_options.source_accuracy * diagonal;
     if (!std::isfinite(diagonal) || !std::isfinite(acc_d)) {
@@ -4839,45 +4844,98 @@ std::vector<VolumePoint> VolumeMap::map(std::vector<VolumePoint> pts, const bool
     }
     const Rat acc(acc_d);
     const Rat acc2 = acc * acc;
+    const Rat half_acc = acc / Rat(2.);
+    const Rat half_acc2 = half_acc * half_acc;
+    const auto within = [](const ExactPoint& a, const ExactPoint& b, const Rat& limit2) {
+        Rat d2(0.);
+        for (int d = 0; d < 3; ++d) {
+            const Rat e = b[d] - a[d];
+            d2 = d2 + e * e;
+        }
+        return d2 <= limit2;
+    };
+
+    std::vector<size_t> prec_hi(pts.size(), 0);
+    for (size_t n = 0; n < pts.size(); ++n) prec_hi[n] = K(level[n] + 1);
+    std::vector<std::optional<ExactPoint>> fin_lo, fin_hi;
+    std::vector<VolumePoint> out_lo = map_once(pts, forward, fin_lo, false, &prec_lo);
+    std::vector<VolumePoint> out_hi = map_once(pts, forward, fin_hi, true, &prec_hi);
+    std::vector<VolumePoint> out = out_hi;
     std::vector<size_t> pending;
     for (size_t n = 0; n < out.size(); ++n) {
-        if (fin[n]) pending.push_back(n);
+        if (fin_hi[n]) store(*fin_hi[n], level[n], out[n]);
+        if (fin_lo[n] || fin_hi[n]) pending.push_back(n);
     }
     VolumeMapStats seen;
-    constexpr size_t kMostTerms = 8;
     std::vector<char> tried_exact(pts.size(), 0);
     while (!pending.empty()) {
-        std::vector<VolumePoint> q;
-        std::vector<size_t> prec;
-        for (const size_t n : pending) {
-            q.push_back(out[n]);
-            prec.push_back(K(level[n]));
-        }
-        std::vector<std::optional<ExactPoint>> back_exact;
-        const std::vector<VolumePoint> back = map_once(q, !forward, back_exact, false, &prec);
+        std::vector<size_t> check_back;
         std::vector<size_t> missed;
-        for (size_t m = 0; m < pending.size(); ++m) {
-            const size_t n = pending[m];
-            const ExactPoint b = back_exact[m] ? *back_exact[m] : exact_of(back[m]);
-            const ExactPoint a = exact_of(pts[n]);
-            Rat d2(0.);
-            for (int d = 0; d < 3; ++d) {
-                const Rat e = b[d] - a[d];
-                d2 = d2 + e * e;
+        for (const size_t n : pending) {
+            const ExactPoint q_lo = fin_lo[n] ? *fin_lo[n] : exact_of(pts[n]);
+            const ExactPoint q_hi = fin_hi[n] ? *fin_hi[n] : exact_of(pts[n]);
+            const bool tgt_ok = within(q_lo, q_hi, acc2);
+            const bool store_ok =
+                tried_exact[n] || !fin_hi[n] || within(exact_of(out[n]), q_hi, half_acc2);
+            if (tgt_ok && store_ok) {
+                check_back.push_back(n);
+            } else {
+                missed.push_back(n);
             }
-            if (!(d2 <= acc2)) missed.push_back(n);
+        }
+        if (!check_back.empty()) {
+            std::vector<VolumePoint> q;
+            std::vector<size_t> prec;
+            q.reserve(check_back.size());
+            prec.reserve(check_back.size());
+            for (const size_t n : check_back) {
+                q.push_back(out[n]);
+                prec.push_back(K(level[n]));
+            }
+            std::vector<std::optional<ExactPoint>> back_exact;
+            const std::vector<VolumePoint> back = map_once(q, !forward, back_exact, false, &prec);
+            std::vector<size_t> passed;
+            for (size_t m = 0; m < check_back.size(); ++m) {
+                const size_t n = check_back[m];
+                const ExactPoint b = back_exact[m] ? *back_exact[m] : exact_of(back[m]);
+                if (!within(exact_of(pts[n]), b, acc2)) {
+                    missed.push_back(n);
+                } else {
+                    passed.push_back(n);
+                }
+            }
+            if (!passed.empty()) {
+                std::vector<VolumePoint> q2;
+                std::vector<size_t> prec2;
+                q2.reserve(passed.size());
+                prec2.reserve(passed.size());
+                for (const size_t n : passed) {
+                    q2.push_back(out[n]);
+                    prec2.push_back(K(level[n] + 1));
+                }
+                std::vector<std::optional<ExactPoint>> back2_exact;
+                const std::vector<VolumePoint> back2 =
+                    map_once(q2, !forward, back2_exact, false, &prec2);
+                for (size_t m = 0; m < passed.size(); ++m) {
+                    const size_t n = passed[m];
+                    const ExactPoint b = back2_exact[m] ? *back2_exact[m] : exact_of(back2[m]);
+                    if (!within(exact_of(pts[n]), b, acc2)) missed.push_back(n);
+                }
+            }
         }
         if (missed.empty()) break;
-        // the missed points again, a level more precisely
+        // Escalate missed points by one level, reusing fin_hi as the next round's fin_lo.
         std::vector<VolumePoint> again;
         std::vector<size_t> again_prec, next, next_exact;
         for (const size_t n : missed) {
-            if (level[n] + 1 > kMostTerms) {
-                if (!tried_exact[n] && fin[n]) {
+            if (level[n] + 1 > max_level[n]) {
+                const ExactPoint q_lo = fin_lo[n] ? *fin_lo[n] : exact_of(pts[n]);
+                const ExactPoint q_hi = fin_hi[n] ? *fin_hi[n] : exact_of(pts[n]);
+                if (!tried_exact[n] && fin_hi[n] && within(q_lo, q_hi, acc2)) {
                     // Coordinate-wise rounding failed to return (e.g., on a slanted outer face);
                     // keep the exact output position for both certification and the caller.
                     tried_exact[n] = 1;
-                    out[n].exact = std::make_shared<ExactPoint>(*fin[n]);
+                    out[n].exact = std::make_shared<ExactPoint>(*fin_hi[n]);
                     next_exact.push_back(n);
                 } else {
                     out[n].exact.reset();
@@ -4886,8 +4944,10 @@ std::vector<VolumePoint> VolumeMap::map(std::vector<VolumePoint> pts, const bool
                 continue;
             }
             ++level[n];
+            out_lo[n] = out_hi[n];
+            fin_lo[n] = fin_hi[n];
             again.push_back(pts[n]);
-            again_prec.push_back(K(level[n]));
+            again_prec.push_back(K(level[n] + 1));
             next.push_back(n);
         }
         if (next.empty() && next_exact.empty()) break;
@@ -4897,11 +4957,10 @@ std::vector<VolumePoint> VolumeMap::map(std::vector<VolumePoint> pts, const bool
                 map_once(again, forward, again_exact, false, &again_prec);
             for (size_t m = 0; m < next.size(); ++m) {
                 const size_t n = next[m];
-                out[n] = redo[m];
-                if (again_exact[m]) {
-                    fin[n] = again_exact[m];
-                    store(*fin[n], level[n], out[n]);
-                }
+                out_hi[n] = redo[m];
+                fin_hi[n] = again_exact[m];
+                out[n] = out_hi[n];
+                if (fin_hi[n]) store(*fin_hi[n], level[n], out[n]);
             }
         }
         next.insert(next.end(), next_exact.begin(), next_exact.end());

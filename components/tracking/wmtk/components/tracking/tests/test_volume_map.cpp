@@ -1925,3 +1925,407 @@ TEST_CASE("volume-map-preserves-more-than-four-tail-terms", "[volume_map]")
     CHECK(vm.stats().uncertified == 0);
     CHECK((back[0].position - pt.position).norm() < 1e-12);
 }
+
+TEST_CASE("volume-map-certify-catches-double-blind-spot", "[volume_map]")
+{
+    // Two smooth ops at exact double vertices: a z-sliver (h = 2^-50) shearing x by +0.5 above a
+    // stationary neighbor, followed by an enclosing tet shifting z by +2/5. Rounded to one double,
+    // double(0.4) - 2/5 falls inside the sliver (true inverse error ~0.0625), but plain-double
+    // (K = 0) self-check cancels 0.4 - 0.4 = 0 and falsely certifies tail = 0.
+    using namespace wmtk::history;
+
+    const double h = std::ldexp(1.0, -50);
+    const std::vector<Eigen::Vector3d> pA = {
+        {0.0, 0.0, 0.0},
+        {2.0, 0.0, 0.0},
+        {0.0, 2.0, 0.0},
+        {0.0, 0.0, h},
+        {0.0, 0.0, -1.0},
+    };
+    const std::vector<Eigen::Vector3d> pB = {
+        {-1.0, -1.0, -1.0},
+        {4.0, -1.0, -1.0},
+        {-1.0, 3.0, -1.0},
+        {-1.0, -1.0, 3.0},
+    };
+    const Eigen::Vector3d v3_dst(0.5, 0.0, h);
+    const Eigen::Vector3d v6_dst(4.0, -1.0, 0.0);
+
+    SurfaceHistory sh;
+    sh.vertices = pA;
+    sh.vertices.insert(sh.vertices.end(), pB.begin(), pB.end());
+    // Boundary faces of the two-tet bipyramid (0..4) and of tet B (5..8)
+    sh.faces = {
+        {0, 1, 3},
+        {1, 2, 3},
+        {2, 0, 3},
+        {0, 4, 1},
+        {1, 4, 2},
+        {2, 4, 0},
+        {5, 7, 6},
+        {5, 6, 8},
+        {6, 7, 8},
+        {7, 5, 8},
+    };
+    sh.vertex_alive.assign(9, 1);
+    sh.face_alive.assign(10, 1);
+    const auto add_move = [&](const uint64_t vid, const Eigen::Vector3d& pos) {
+        Edit se;
+        se.kind = EditKind::move_vertices;
+        se.moves.push_back(VertexMove{vid, pos, Eigen::Vector3d::Zero()});
+        sh.edits.push_back(se);
+    };
+    add_move(3, v3_dst);
+    add_move(6, v6_dst);
+
+    VolumeHistory vh;
+    vh.regions = {{0}};
+    vh.surface = surface_key(sh);
+    {
+        VolumeEdit ve;
+        ve.op = VolumeOp::smooth;
+        ve.first_edit = 0;
+        ve.n_edits = 1;
+        ve.vertices = {0, 1, 2, 3, 4};
+        ve.positions = pA;
+        ve.surface_before = {0, 1, 2, 3, 4};
+        ve.surface_after = {0, 1, 2, 3, 4};
+        ve.moved = {{3, v3_dst}};
+        ve.tets = {{{0, 1, 2, 3}}, {{0, 2, 1, 4}}};
+        ve.regions = {0, 0};
+        ve.op_vertices = {3};
+        vh.edits.push_back(ve);
+    }
+    {
+        VolumeEdit ve;
+        ve.op = VolumeOp::smooth;
+        ve.first_edit = 1;
+        ve.n_edits = 1;
+        ve.vertices = {5, 6, 7, 8};
+        ve.positions = pB;
+        ve.surface_before = {5, 6, 7, 8};
+        ve.surface_after = {5, 6, 7, 8};
+        ve.moved = {{1, v6_dst}};
+        ve.tets = {{{0, 1, 2, 3}}};
+        ve.regions = {0};
+        ve.op_vertices = {1};
+        vh.edits.push_back(ve);
+    }
+
+    VolumeMap vm(sh, vh);
+    vm.build_all();
+    REQUIRE(vm.stats().built == 2);
+    REQUIRE(vm.stats().failed == 0);
+
+    VolumePoint pt;
+    pt.position = Eigen::Vector3d(1.0, 0.25, std::ldexp(1.0, -105));
+    const auto there = vm.to_output({pt});
+    REQUIRE(there.size() == 1);
+    CHECK(vm.stats().uncertified == 0);
+
+    // High-accuracy inverse (min_level >= 1, K >= 2) to measure true source-space error.
+    VolumeMapOptions exact_opts;
+    exact_opts.source_accuracy = 1e-20;
+    VolumeMap vm_exact(sh, vh, exact_opts);
+    const auto true_back = vm_exact.to_input(there);
+    REQUIRE(true_back.size() == 1);
+    CHECK((true_back[0].position - pt.position).norm() < 1e-11);
+    CHECK(!there[0].tail.empty());
+}
+
+TEST_CASE("volume-map-collapse-sliver-certify-blind-spot", "[volume_map]")
+{
+    // Extracted from Thingi10K 67821 refine op 101 (region 1, 14 tets, edge collapse 10 -> 8
+    // incident to a sliver tet {0, 2, 10, 8} of det6 ~ 3.55e-14). The query point lies strictly
+    // outside the patch (min exact barycentric ~ -2.59e-17), so the true forward map leaves it
+    // stationary. Without higher-precision certification, plain-double locate admits it into the
+    // sliver and moves it by ~7.75e-8 while certifying it symmetrically with uncertified == 0.
+    using namespace wmtk::history;
+
+    const std::vector<Eigen::Vector3d> P = {
+        {0x1.9ba708db1f2c5p+0, 0x1.d57d2cb9e2f38p+0, 0x1.3e5ddc8c6f596p+0},
+        {0x1.356b35bd7d4ffp+1, 0x1.98ba2dfd2fddfp-3, 0x1.f5c792a0a2b00p-2},
+        {0x1.e000000000000p+1, 0x1.7df7dffab18f6p+0, 0x1.6c606b84d39a0p+0},
+        {0x1.328064452e9f0p+1, 0x1.04b5012920992p-2, 0x1.233f8c3bac954p+2},
+        {0x1.e000000000000p+1, 0x1.6b53f6cd756c0p-4, 0x1.c1dd4cc54de78p+1},
+        {0x1.c48c9320d9946p+0, 0x1.c48c9320d9946p+0, 0x1.a339ba9f90354p+1},
+        {0x1.2ed548d5860edp+1, 0x0.0000000000000p+0, 0x1.7cfceef489798p-2},
+        {0x1.669401b32b39ep+1, 0x0.0000000000000p+0, 0x1.7719012a96826p-1},
+        {0x1.3ffffffffffffp+1, 0x0.0000000000000p+0, 0x1.11555fa87ba35p+1},
+        {0x1.e000000000000p+1, 0x0.0000000000000p+0, 0x1.5ac3381019232p+0},
+        {0x1.3ffffffffffffp+1, 0x0.0000000000000p+0, 0x1.11555fa87ba4bp+1},
+        {0x1.e000000000000p+1, 0x0.0000000000000p+0, 0x1.c87332c8be186p+1},
+        {0x1.e000000000000p+1, 0x0.0000000000000p+0, 0x1.97417f268d434p+1},
+        {0x1.2a7dd13a564ebp+1, 0x0.0000000000000p+0, 0x1.1d55fafe71e11p+2},
+    };
+    const std::vector<std::array<uint32_t, 4>> tets = {
+        {{1, 6, 7, 8}},
+        {{3, 4, 11, 10}},
+        {{3, 10, 11, 13}},
+        {{2, 4, 10, 12}},
+        {{2, 9, 12, 10}},
+        {{2, 9, 10, 8}},
+        {{3, 4, 10, 5}},
+        {{2, 4, 5, 10}},
+        {{4, 12, 11, 10}},
+        {{0, 1, 2, 8}},
+        {{0, 2, 10, 8}},
+        {{0, 2, 5, 10}},
+        {{1, 2, 8, 9}},
+        {{1, 7, 9, 8}},
+    };
+
+    std::map<std::array<uint32_t, 3>, std::vector<uint32_t>> opp;
+    for (const auto& t : tets) {
+        for (int k = 0; k < 4; ++k) {
+            std::array<uint32_t, 3> f = {{t[(k + 1) % 4], t[(k + 2) % 4], t[(k + 3) % 4]}};
+            std::sort(f.begin(), f.end());
+            opp[f].push_back(t[k]);
+        }
+    }
+    SurfaceHistory sh;
+    sh.vertices = P;
+    sh.vertex_alive.assign(P.size(), 1);
+    for (const auto& [f, o] : opp) {
+        if (o.size() != 1) continue;
+        std::array<uint64_t, 3> g = {{f[0], f[1], f[2]}};
+        if (volume::orient(P[g[0]], P[g[1]], P[g[2]], P[o[0]]) > 0) std::swap(g[1], g[2]);
+        sh.faces.push_back(g);
+    }
+    sh.face_alive.assign(sh.faces.size(), 1);
+    Edit se;
+    se.kind = EditKind::collapse_edge;
+    se.v = {10, 8};
+    sh.edits.push_back(se);
+
+    VolumeHistory vh;
+    vh.regions = {{0}};
+    vh.surface = surface_key(sh);
+    VolumeEdit ve;
+    ve.op = VolumeOp::collapse;
+    ve.first_edit = 0;
+    ve.n_edits = 1;
+    for (uint64_t i = 0; i < P.size(); ++i) {
+        ve.vertices.push_back(i);
+        ve.surface_before.push_back(i);
+        ve.surface_after.push_back(i == 10 ? kNoVertex : i);
+    }
+    ve.positions = P;
+    ve.tets = tets;
+    ve.regions.assign(tets.size(), 0);
+    ve.op_vertices = {10, 8};
+    for (uint32_t k = 0; k < tets.size(); ++k) {
+        auto t = tets[k];
+        bool has10 = false, has8 = false;
+        for (const uint32_t v : t) {
+            if (v == 10) has10 = true;
+            if (v == 8) has8 = true;
+        }
+        if (has10) {
+            ve.removed.push_back(k);
+            if (!has8) {
+                for (uint32_t& v : t) {
+                    if (v == 10) v = 8;
+                }
+                ve.added.push_back(t);
+                ve.added_regions.push_back(0);
+            }
+        }
+    }
+    vh.edits.push_back(ve);
+
+    VolumeMap vm(sh, vh);
+    vm.build_all();
+    REQUIRE(vm.stats().built == 1);
+    REQUIRE(vm.stats().failed == 0);
+
+    VolumePoint pt;
+    pt.position = Eigen::Vector3d(0x1.3b54d0d25b99ap+1, 0x1.332aa598431dap-4, 0x1.0caa6fb485060p+1);
+    pt.region = 0;
+    const auto out = vm.to_output({pt});
+    REQUIRE(out.size() == 1);
+    CHECK(vm.stats().uncertified == 0);
+    CHECK((out[0].position - pt.position).norm() == 0.0);
+
+    const auto back = vm.to_input(out);
+    REQUIRE(back.size() == 1);
+    CHECK(vm.stats().uncertified == 0);
+    CHECK((back[0].position - pt.position).norm() < 1e-12);
+}
+
+TEST_CASE("volume-map-target-space-certify-67821", "[volume_map]")
+{
+    // Extracted from Thingi10K 67821 refine (region 0, ops 13, 14, 98, 99, 100, 101; 6 collapses,
+    // 23 vertices, 32 initial tets) and query point i=0. Plain-double forward mapping drifts by
+    // ~8.77e-9 in target space (~1.06e-3 in the full history) while the inverse contracts that
+    // error back to ~6.3e-16 in source space, so source-only certification (even at K(0) and K(1))
+    // silently accepts the wrong target position with uncertified == 0. Dual-level target-space
+    // agreement catches the drift, escalates to level 1, and matches the high-precision image.
+    using namespace wmtk::history;
+
+    const std::vector<Eigen::Vector3d> P = {
+        {0x1.cd19fcd71f8efp+0, -0x1.afe6d54d026d2p+0, 0x1.000c3be50db98p+0},
+        {0x1.2d137dad0ebaep+1, 0x0p+0, 0x1.1685261141e8dp-1},
+        {0x1.3ffffffffffffp+1, 0x0p+0, 0x1.11555fa87ba35p+1},
+        {0x1.669401b32b39ep+1, 0x0p+0, 0x1.7719012a96826p-1},
+        {0x1.ep+1, -0x1.f8c55281e0edp-2, 0x1.54f17e14bda8p+0},
+        {0x1.4p+1, -0x1.4000126c9f927p-51, 0x1.11555fa87ba4p+1},
+        {0x1.4000000000011p+1, 0x0p+0, 0x1.11555fa87ba53p+1},
+        {0x1.4000000000001p+1, 0x0p+0, 0x1.11555fa87ba3fp+1},
+        {0x1.ep+1, 0x0p+0, 0x1.5ac3381019232p+0},
+        {0x1.3ffffffffffffp+1, 0x0p+0, 0x1.11555fa87ba4p+1},
+        {0x1.3ffffffffffffp+1, 0x0p+0, 0x1.11555fa87ba4bp+1},
+        {0x1.4d2d31c74d112p+1, 0x0p+0, 0x1.218e727505611p+2},
+        {0x1.ep+1, 0x0p+0, 0x1.c87332c8be186p+1},
+        {0x1.2a7dd13a564ebp+1, 0x0p+0, 0x1.1d55fafe71e11p+2},
+        {0x1.ep+1, -0x1.66be3fc8eb8d5p+0, 0x1.183e97bcf67d5p+2},
+        {0x1.0b19d40d1eeacp+1, -0x1.fed78c3583b17p-1, 0x1.062a776fbaaf8p+2},
+        {0x1.34816cb029fa3p+1, 0x0p+0, 0x1.7067ffadb7a52p+2},
+        {0x1.4f92917e73657p+1, 0x0p+0, 0x1.aa92fe1d7c00dp+2},
+        {0x1.ep+1, 0x0p+0, 0x1.6e6f4a6cbae2dp+2},
+        {0x1.ep+1, -0x1.54cc6be25ea8ap+0, 0x1.1fa3b31fb1f6p+1},
+        {0x1.c48c9320d9946p+0, -0x1.c48c9320d9946p+0, 0x1.cc1d225778254p+1},
+        {0x1.ep+1, 0x0p+0, 0x1.97417f268d434p+1},
+        {0x1.2ed548d5860edp+1, 0x0p+0, 0x1.7cfceef489798p-2},
+    };
+    std::vector<std::array<uint32_t, 4>> cur_tets = {
+        {{0, 1, 2, 3}},     {{0, 4, 3, 2}},     {{0, 22, 2, 3}},    {{0, 4, 2, 5}},
+        {{4, 5, 0, 19}},    {{0, 19, 5, 20}},   {{4, 3, 2, 7}},     {{4, 5, 7, 2}},
+        {{5, 9, 7, 2}},     {{4, 3, 7, 8}},     {{4, 5, 6, 7}},     {{4, 5, 12, 6}},
+        {{4, 5, 19, 12}},   {{4, 8, 7, 6}},     {{4, 8, 6, 21}},    {{4, 21, 6, 12}},
+        {{5, 7, 9, 6}},     {{5, 10, 6, 9}},    {{5, 10, 12, 6}},   {{5, 10, 11, 12}},
+        {{5, 10, 13, 11}},  {{5, 14, 12, 11}},  {{5, 14, 11, 13}},  {{5, 19, 12, 14}},
+        {{5, 14, 13, 15}},  {{20, 14, 5, 15}},  {{20, 19, 5, 14}},  {{14, 11, 18, 12}},
+        {{14, 11, 13, 16}}, {{14, 11, 16, 17}}, {{14, 11, 17, 18}}, {{14, 15, 16, 13}},
+    };
+    const std::vector<std::pair<uint32_t, uint32_t>> collapses = {
+        {7, 2},
+        {9, 10},
+        {11, 13},
+        {5, 10},
+        {6, 10},
+        {10, 2},
+    };
+
+    std::map<std::array<uint32_t, 3>, std::vector<uint32_t>> opp;
+    for (const auto& t : cur_tets) {
+        for (int k = 0; k < 4; ++k) {
+            std::array<uint32_t, 3> f = {{t[(k + 1) % 4], t[(k + 2) % 4], t[(k + 3) % 4]}};
+            std::sort(f.begin(), f.end());
+            opp[f].push_back(t[k]);
+        }
+    }
+    SurfaceHistory sh;
+    sh.vertices = P;
+    sh.vertex_alive.assign(P.size(), 1);
+    for (const auto& [f, o] : opp) {
+        if (o.size() != 1) continue;
+        std::array<uint64_t, 3> g = {{f[0], f[1], f[2]}};
+        if (volume::orient(P[g[0]], P[g[1]], P[g[2]], P[o[0]]) > 0) std::swap(g[1], g[2]);
+        sh.faces.push_back(g);
+    }
+    sh.face_alive.assign(sh.faces.size(), 1);
+
+    VolumeHistory vh;
+    vh.regions = {{0}};
+    for (size_t idx = 0; idx < collapses.size(); ++idx) {
+        const auto [vf, vt] = collapses[idx];
+        Edit se;
+        se.kind = EditKind::collapse_edge;
+        se.v = {vf, vt};
+        sh.edits.push_back(se);
+
+        VolumeEdit ve;
+        ve.op = VolumeOp::collapse;
+        ve.first_edit = idx;
+        ve.n_edits = 1;
+        std::map<uint32_t, uint32_t> loc;
+        auto get_l = [&](const uint32_t v) -> uint32_t {
+            const auto it = loc.find(v);
+            if (it != loc.end()) return it->second;
+            const uint32_t id = static_cast<uint32_t>(ve.vertices.size());
+            loc[v] = id;
+            ve.vertices.push_back(v);
+            ve.positions.push_back(P[v]);
+            ve.surface_before.push_back(v);
+            ve.surface_after.push_back(v == vf ? kNoVertex : v);
+            return id;
+        };
+        for (const auto& t0 : cur_tets) {
+            bool has = false;
+            for (const uint32_t v : t0) {
+                if (v == vf || v == vt) has = true;
+            }
+            if (!has) continue;
+            std::array<uint32_t, 4> t;
+            for (int j = 0; j < 4; ++j) t[j] = get_l(t0[j]);
+            ve.tets.push_back(t);
+            ve.regions.push_back(0);
+        }
+        const uint32_t lvf = loc[vf], lvt = loc[vt];
+        ve.op_vertices = {lvf, lvt};
+        for (uint32_t k = 0; k < ve.tets.size(); ++k) {
+            auto t = ve.tets[k];
+            bool hf = false, ht = false;
+            for (const uint32_t v : t) {
+                if (v == lvf) hf = true;
+                if (v == lvt) ht = true;
+            }
+            if (hf) {
+                ve.removed.push_back(k);
+                if (!ht) {
+                    for (uint32_t& v : t) {
+                        if (v == lvf) v = lvt;
+                    }
+                    ve.added.push_back(t);
+                    ve.added_regions.push_back(0);
+                }
+            }
+        }
+        vh.edits.push_back(ve);
+
+        std::vector<std::array<uint32_t, 4>> next_tets;
+        for (auto t : cur_tets) {
+            bool hf = false, ht = false;
+            for (const uint32_t v : t) {
+                if (v == vf) hf = true;
+                if (v == vt) ht = true;
+            }
+            if (hf && ht) continue;
+            if (hf) {
+                for (uint32_t& v : t) {
+                    if (v == vf) v = vt;
+                }
+            }
+            next_tets.push_back(t);
+        }
+        cur_tets = std::move(next_tets);
+    }
+    vh.surface = surface_key(sh);
+
+    VolumeMap vm(sh, vh);
+    vm.build_all();
+    REQUIRE(vm.stats().built == 6);
+    REQUIRE(vm.stats().failed == 0);
+
+    VolumeMapOptions exact_opts;
+    exact_opts.source_accuracy = 1e-20;
+    VolumeMap vm_exact(sh, vh, exact_opts);
+
+    VolumePoint pt;
+    pt.position = Eigen::Vector3d(0x1.4p+1, -0x1.8fea5b6e0774fp-54, 0x1.11555fa87ba3fp+1);
+    pt.region = 0;
+
+    const auto out = vm.to_output({pt});
+    const auto ref = vm_exact.to_output({pt});
+    REQUIRE(out.size() == 1);
+    REQUIRE(ref.size() == 1);
+    CHECK(vm.stats().uncertified == 0);
+    CHECK(!out[0].tail.empty());
+    CHECK((out[0].position - ref[0].position).norm() < 1e-14);
+
+    const auto back = vm.to_input(out);
+    REQUIRE(back.size() == 1);
+    CHECK(vm.stats().uncertified == 0);
+    CHECK((back[0].position - pt.position).norm() < 1e-14);
+}
