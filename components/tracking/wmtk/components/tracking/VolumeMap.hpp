@@ -109,6 +109,11 @@ struct VolumeSurfaceStats
     /// exactly; those of them the double-double bounds could not decide, checked exactly; and
     /// the exact checks done again for vertices given more terms since (by stage 1 or 2).
     size_t stage0_checked = 0, stage0_exact = 0, stage0_rechecked = 0;
+    /// Output triangles checked for interior accuracy under the inverse volume map (stage 0):
+    /// every triangle with a non-exact corner; those not already proven by the per-triangle
+    /// Lipschitz bound (`delta * lip_bound <= acc_d`) whose centroid and edge midpoints are
+    /// checked exactly.
+    size_t stage0_tri_checked = 0, stage0_tri_exact = 0;
     /// Output triangles with zero area (or repeated corners) in doubles alone (without their
     /// expansion tails), and output vertices sharing identical double coordinates with an earlier
     /// vertex (separated only by their tails). Both are 0 in the certified exact geometry
@@ -120,6 +125,8 @@ struct VolumeSurfaceStats
     /// Give-up / fallback counters (all 0 in a clean run):
     /// - stage0_unresolved: vertices that did not map back to source_accuracy with the most
     ///   terms allowed (8), or whose map gave no image to compare;
+    /// - stage0_tri_unresolved: triangles whose interior/edge-midpoint check did not pass to
+    ///   source_accuracy with the most terms allowed (8), or whose map gave no image to compare;
     /// - emission_stage1_unresolved: vertices/triangles still unresolved when stage 1A/1B hit
     ///   its pass cap;
     /// - emission_stage2_unresolved: vertices still unresolved when stage 2 hit its pass cap;
@@ -128,6 +135,7 @@ struct VolumeSurfaceStats
     ///   dropped in triangulate_convex;
     /// - triangulate_fan_fallback: polygons where ear-clipping fell back to a fan.
     size_t stage0_unresolved = 0;
+    size_t stage0_tri_unresolved = 0;
     /// With VolumeMapOptions::check_fast_bounds: vertices stage 0's double-double bounds passed
     /// whose exact images are not where the bounds claim (0: the bounds hold).
     size_t stage0_fast_wrong = 0;
@@ -141,8 +149,9 @@ struct VolumeSurfaceStats
     size_t warnings() const
     {
         return ops_failed + skipped_flat_ops + inconsistent_vertices + stage0_unresolved +
-               stage0_fast_wrong + emission_stage1_unresolved + emission_stage2_unresolved +
-               weld_dropped_triangles + triangulate_degenerate + triangulate_fan_fallback;
+               stage0_tri_unresolved + stage0_fast_wrong + emission_stage1_unresolved +
+               emission_stage2_unresolved + weld_dropped_triangles + triangulate_degenerate +
+               triangulate_fan_fallback;
     }
 };
 

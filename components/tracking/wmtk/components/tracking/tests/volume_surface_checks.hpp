@@ -419,6 +419,7 @@ void require_clean(const SurfaceCheck& c, const VolumeSurfaceStats& st)
     CHECK(st.skipped_flat_ops == 0);
     CHECK(st.inconsistent_vertices == 0);
     CHECK(st.stage0_unresolved == 0);
+    CHECK(st.stage0_tri_unresolved == 0);
     CHECK(c.non_manifold == 0);
     CHECK(c.open_inside == 0);
     CHECK(c.t_junctions == 0);

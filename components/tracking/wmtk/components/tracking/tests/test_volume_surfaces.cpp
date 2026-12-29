@@ -1549,3 +1549,161 @@ TEST_CASE("volume-surfaces-vertices-on-outer-faces", "[volume_surfaces]")
         CHECK(st.exact_vertices == 0);
     }
 }
+
+TEST_CASE("volume-surfaces-stage0-certifies-triangle-interior", "[volume_surfaces]")
+{
+    // Regression test for #37284 (op 254+255): a triangle whose three emitted corners each pass
+    // Stage 0 individually can still have an emitted interior point (centroid / edge midpoint)
+    // that maps back far off the source triangle when a nearby thin tet strongly amplifies the
+    // corners' rounding remainder.
+    //
+    // Setup: 5 positive tets tiling the bipyramid conv(v0, v1, v2, v3, v5), with slanted internal
+    // face F = (v1, v2, v3) on x + y + z = 0. Interior vertex v4 moves from (-1/4, -1/4, -1/4)
+    // to (-h, -h, -h), squashing tet (v1, v3, v2, v4) so its inverse stretches perturbations in
+    // x + y + z by 0.25 / h. Two corners p_a = (1/5, -1/3, 2/15) and p_b = (-1/3, 1/5, 2/15) lie
+    // strictly inside F and round at 1 tail term to x + y + z = +3.85e-34 > 0 (inside the
+    // stationary identity tet (v1, v2, v3, v5)), so all three corners pass Stage 0 at <= 1 tail
+    // term. Yet the emitted centroid lies strictly inside the squashed tet (x + y + z < 0) and
+    // is amplified by 0.25 / h (~4.7e-5 error at h = 2^-100 before this fix, with 0 warnings).
+    using namespace wmtk::history;
+    const auto build_squashed = [](const double h) {
+        SurfaceHistory sh;
+        sh.vertices = {
+            Eigen::Vector3d(-1.0, -1.0, -1.0),
+            Eigen::Vector3d(1.0, -1.0, 0.0),
+            Eigen::Vector3d(0.0, 1.0, -1.0),
+            Eigen::Vector3d(-1.0, 0.0, 1.0),
+            Eigen::Vector3d(1.0, 1.0, 1.0),
+        };
+        sh.faces = {
+            {0, 1, 2},
+            {0, 2, 3},
+            {0, 3, 1},
+            {4, 2, 1},
+            {4, 3, 2},
+            {4, 1, 3},
+        };
+        sh.vertex_alive.assign(sh.vertices.size(), 1);
+        sh.face_alive.assign(sh.faces.size(), 1);
+
+        VolumeHistory vh;
+        vh.regions = {{0}};
+        vh.surface = surface_key(sh);
+        VolumeEdit ve;
+        ve.op = VolumeOp::smooth;
+        ve.first_edit = 0;
+        ve.n_edits = 0;
+        ve.vertices = {0, 1, 2, 3, 4, 5};
+        ve.positions = {
+            Eigen::Vector3d(-1.0, -1.0, -1.0),
+            Eigen::Vector3d(1.0, -1.0, 0.0),
+            Eigen::Vector3d(0.0, 1.0, -1.0),
+            Eigen::Vector3d(-1.0, 0.0, 1.0),
+            Eigen::Vector3d(-0.25, -0.25, -0.25),
+            Eigen::Vector3d(1.0, 1.0, 1.0),
+        };
+        ve.surface_before = {0, 1, 2, 3, kNoVertex, 4};
+        ve.surface_after = ve.surface_before;
+        ve.moved = {{4, Eigen::Vector3d(-h, -h, -h)}};
+        ve.tets = {
+            {{1, 3, 2, 4}},
+            {{1, 2, 0, 4}},
+            {{2, 3, 0, 4}},
+            {{3, 1, 0, 4}},
+            {{1, 2, 3, 5}},
+        };
+        ve.regions.assign(ve.tets.size(), 0);
+        ve.op_vertices = {4};
+        vh.edits.push_back(std::move(ve));
+        return std::make_pair(std::move(sh), std::move(vh));
+    };
+
+    const auto make_input_tri = []() {
+        const auto exact_vp = [](const Q& x, const Q& y, const Q& z) {
+            VolumePoint vp;
+            vp.exact = std::make_shared<ExactPoint>(ExactPoint{{x, y, z}});
+            vp.position = Eigen::Vector3d(x.to_double(), y.to_double(), z.to_double());
+            return vp;
+        };
+        VolumeSurfaceMesh in;
+        in.vertices = {
+            exact_vp(Q(1) / Q(5), Q(-1) / Q(3), Q(2) / Q(15)),
+            exact_vp(Q(-1) / Q(3), Q(1) / Q(5), Q(2) / Q(15)),
+            exact_vp(Q(-1) / Q(4), Q(-1) / Q(4), Q(-1) / Q(4)),
+        };
+        in.triangles.push_back({{{0, 1, 2}}, 0, 0});
+        return in;
+    };
+
+    SECTION("high inverse stretch extends corner tails so emitted centroid maps back accurately")
+    {
+        const double h = std::ldexp(1.0, -100);
+        const auto [sh, vh] = build_squashed(h);
+        VolumeMapOptions opt;
+        opt.certify = true;
+        VolumeMap vm(sh, vh, opt);
+        vm.build_all();
+        REQUIRE(vm.stats().built == 1);
+        REQUIRE(vm.stats().failed == 0);
+
+        const auto in = make_input_tri();
+        VolumeSurfaceStats st;
+        const auto out = vm.surfaces_to_output(in, &st, true);
+        REQUIRE(out.triangles.size() == 1);
+        CHECK(st.warnings() == 0);
+        CHECK(st.stage0_tri_checked >= 1);
+        CHECK(st.stage0_tri_unresolved == 0);
+
+        // Evaluate the exact centroid of the emitted output triangle (using position + tail only,
+        // exactly as a downstream consumer reads the emitted mesh) and map it back.
+        const auto& tv = out.triangles[0].v;
+        ExactPoint c_em{{Q(0), Q(0), Q(0)}};
+        for (const uint32_t u : tv) {
+            const ExactPoint pu = exact_point(out.vertices[u]);
+            for (int d = 0; d < 3; ++d) c_em[d] = c_em[d] + pu[d];
+        }
+        const Q third = Q(1) / Q(3);
+        for (int d = 0; d < 3; ++d) c_em[d] = c_em[d] * third;
+
+        VolumePoint q_em;
+        q_em.exact = std::make_shared<ExactPoint>(c_em);
+        q_em.position =
+            Eigen::Vector3d(c_em[0].to_double(), c_em[1].to_double(), c_em[2].to_double());
+        q_em.region = 0;
+        const auto back = vm.to_input({q_em});
+        REQUIRE(back.size() == 1);
+
+        // Expected source centroid: ((-1/5 - 1/3 - 1/4)/3? exact average of p_a, p_b, p_c).
+        // p_a + p_b + p_c = (-2/15 - 1/4, -2/15 - 1/4, 4/15 - 1/4) = (-23/60, -23/60, 1/60).
+        const Eigen::Vector3d expected(
+            (Q(-23) / Q(180)).to_double(),
+            (Q(-23) / Q(180)).to_double(),
+            (Q(1) / Q(180)).to_double());
+        const double err = (back[0].position - expected).norm();
+        CAPTURE(err, out.vertices[tv[0]].tail.size(), out.vertices[tv[1]].tail.size());
+        CHECK(err < 1e-14);
+    }
+
+    SECTION("exceeding 8 tail terms reports stage0_tri_unresolved and throws under strict")
+    {
+        // With h = 2^-450, even 8 tail terms (~2^-470 remainder) are amplified to ~2^-22 >> 2^-50.
+        // Because c_after has x + y + z = -3 * 2^-450 and the 8-term remainder is ~2^-470, the
+        // emitted centroid stays strictly inside the squashed tet and cannot be certified within
+        // 8 tail terms.
+        const double h = std::ldexp(1.0, -450);
+        const auto [sh, vh] = build_squashed(h);
+        VolumeMapOptions opt;
+        opt.certify = true;
+        VolumeMap vm(sh, vh, opt);
+        vm.build_all();
+        REQUIRE(vm.stats().built == 1);
+
+        const auto in = make_input_tri();
+        VolumeSurfaceStats st;
+        const auto out = vm.surfaces_to_output(in, &st, false);
+        REQUIRE(out.triangles.size() == 1);
+        CHECK(st.stage0_tri_unresolved >= 1);
+        CHECK(st.warnings() >= 1);
+        CHECK_THROWS(vm.surfaces_to_output(in, nullptr, true));
+    }
+}

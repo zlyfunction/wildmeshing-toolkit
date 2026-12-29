@@ -1068,9 +1068,16 @@ the one it ends at.
     both points mapped back, at 4 then 9 doubles a step, and compared), given a term more until
     they pass, up to 8 terms. A vertex an operation's map failed for has no image to compare,
     and is unresolved, as is one still off at 8 terms (`stage0_unresolved`); a vertex checked
-    exactly that stage 1 or 2 gives more terms is checked again (`stage0_rechecked`). The
-    polygons' estimates of how much the maps amplify (`lip_bound`, from the patches'
-    conditioning in doubles: not a bound) only order the exact checks. Most output vertices
+    exactly that stage 1 or 2 gives more terms is checked again (`stage0_rechecked`). Output
+    triangles with non-exact corners are certified next (`stage0_tri_checked`): each polygon
+    carries a rigorous per-operation inverse Lipschitz bound (`lip_bound`, computed from exact
+    Frobenius norms of every affine piece, set to infinity near moving boundaries or failed ops),
+    and whenever `delta_T * lip_bound <= acc_d` holds (extending violating corners up to 8 terms
+    if needed), every interior point of the emitted triangle is proven within `source_accuracy`.
+    Triangles whose bound is infinite or too large for 8 terms check their centroid and three
+    edge midpoints through the same fast double-double interval pass, falling back to exact
+    4-sample certification (`stage0_tri_exact`) only for flagged triangles, extending all three
+    corners until all four samples pass or counting `stage0_tri_unresolved` at 8 terms. Most output vertices
     lie on the boundary of the pieces they were cut at, where the bounds cannot pick a piece:
     the pass goes by every piece its bounds cannot rule out -- the cones from a patch's centre,
     the cap's pieces, a decomposition's corners, the tets the point may be in -- to the union
@@ -1104,7 +1111,7 @@ the one it ends at.
     checked exactly and checked again (`stage0_checked`, `stage0_exact`, `stage0_rechecked`),
     `degenerate_in_doubles`, `duplicate_vertices_in_doubles`, the vertices written exactly
     (`exact_vertices`, not a warning), and give-up/fallback counters
-    (`stage0_unresolved`, `emission_stage1_unresolved`, `emission_stage2_unresolved`,
+    (`stage0_unresolved`, `stage0_tri_unresolved`, `emission_stage1_unresolved`, `emission_stage2_unresolved`,
     `weld_dropped_triangles`, `triangulate_degenerate`, `triangulate_fan_fallback`; in C++,
     with `check_fast_bounds`, `stage0_fast_wrong`). Any nonzero
     warning counter (these, `ops_failed`, `skipped_flat_ops` and `inconsistent_vertices`) logs a
