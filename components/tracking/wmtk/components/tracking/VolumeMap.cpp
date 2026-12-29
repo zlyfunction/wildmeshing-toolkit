@@ -4979,6 +4979,75 @@ std::vector<VolumePoint> VolumeMap::map(std::vector<VolumePoint> pts, const bool
     return with_lo(out);
 }
 
+std::vector<char> VolumeMap::certify_images(
+    const std::vector<VolumePoint>& src,
+    const std::vector<VolumePoint>& img,
+    const bool forward) const
+{
+    std::vector<char> ok(img.size(), 1);
+    if (!m_options.certify || img.empty() || m_volume.edits.empty()) return ok;
+    const double diagonal = (m_grid_hi - m_grid_lo).stableNorm();
+    const double acc_d = m_options.source_accuracy * diagonal;
+    if (!std::isfinite(diagonal) || !std::isfinite(acc_d)) {
+        log_and_throw_error("VolumeMap::certify_images: non-finite bounding box diagonal");
+    }
+    const Rat acc(acc_d);
+    const Rat acc2 = acc * acc;
+    const auto within = [](const ExactPoint& a, const ExactPoint& b, const Rat& limit2) {
+        Rat d2(0.);
+        for (int d = 0; d < 3; ++d) {
+            const Rat e = b[d] - a[d];
+            d2 = d2 + e * e;
+        }
+        return d2 <= limit2;
+    };
+    const auto K = [](const size_t L) { return L == 0 ? size_t(0) : L + 1; };
+    const size_t min_level = (m_options.source_accuracy < 0x1p-51) ? size_t(1) : size_t(0);
+
+    std::vector<VolumePoint> q = img;
+    std::vector<size_t> level(q.size(), 0);
+    std::vector<size_t> prec1(q.size(), 0);
+    for (size_t n = 0; n < q.size(); ++n) {
+        if (q[n].position.allFinite() && q[n].tail.empty() && !q[n].lo.isZero(0)) {
+            q[n].tail.push_back(q[n].lo);
+        }
+        const size_t given = q[n].exact ? std::max<size_t>(1, q[n].tail.size()) : q[n].tail.size();
+        level[n] = std::max(min_level, given);
+        prec1[n] = K(level[n]);
+    }
+
+    std::vector<std::optional<ExactPoint>> back1_exact;
+    const std::vector<VolumePoint> back1 = map_once(q, !forward, back1_exact, false, &prec1);
+    std::vector<size_t> passed;
+    std::vector<VolumePoint> q2;
+    std::vector<size_t> prec2;
+    for (size_t n = 0; n < q.size(); ++n) {
+        const ExactPoint b = back1_exact[n] ? *back1_exact[n] : exact_of(back1[n]);
+        if (!within(exact_of(src[n]), b, acc2)) {
+            ok[n] = 0;
+        } else {
+            passed.push_back(n);
+            q2.push_back(q[n]);
+            prec2.push_back(K(level[n] + 1));
+        }
+    }
+    if (!passed.empty()) {
+        std::vector<std::optional<ExactPoint>> back2_exact;
+        const std::vector<VolumePoint> back2 = map_once(q2, !forward, back2_exact, false, &prec2);
+        for (size_t m = 0; m < passed.size(); ++m) {
+            const size_t n = passed[m];
+            const ExactPoint b = back2_exact[m] ? *back2_exact[m] : exact_of(back2[m]);
+            if (!within(exact_of(src[n]), b, acc2)) ok[n] = 0;
+        }
+    }
+    return ok;
+}
+
+void VolumeMap::record_tet_uncertified(const size_t count) const
+{
+    m_shared->stats.tet_uncertified += count;
+}
+
 std::vector<VolumePoint> VolumeMap::map_once(
     std::vector<VolumePoint> pts,
     const bool forward,

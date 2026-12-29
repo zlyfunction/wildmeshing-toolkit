@@ -198,6 +198,9 @@ struct VolumeMapStats
     /// came from (VolumeMapOptions::certify), the most terms one took, and points that still
     /// did not come back to source_accuracy with the most terms allowed.
     size_t tailed = 0, most_terms = 0, uncertified = 0;
+    /// Output TetPoints (VolumeTracking::map_points) that still did not certify after barycentric
+    /// tail escalation (reaching the maximum terms or failing exact barycentric lookup).
+    size_t tet_uncertified = 0;
     /// Steps of points carried past doubles (an operation's map applied to one point): taken
     /// in double-doubles, where their bounds decide every sign, and exactly (GMP rationals).
     size_t dd_steps = 0, exact_steps = 0;
@@ -346,6 +349,16 @@ public:
     struct Faces;
 
 private:
+    friend class VolumeTracking;
+    bool certify_enabled() const { return m_options.certify; }
+    /// Return-accuracy check matching map(): maps each candidate image point `img[n]` back
+    /// (`!forward`) at its own precision K(L) and K(L + 1) without counting stats, returning 1
+    /// iff both preimages lie within `source_accuracy * diagonal` of `src[n]`.
+    std::vector<char> certify_images(
+        const std::vector<VolumePoint>& src,
+        const std::vector<VolumePoint>& img,
+        bool forward) const;
+    void record_tet_uncertified(size_t count) const;
     std::vector<VolumePoint> map(std::vector<VolumePoint> points, bool forward) const;
     VolumeSurfaceMesh map_surfaces(
         const VolumeSurfaceMesh& s,

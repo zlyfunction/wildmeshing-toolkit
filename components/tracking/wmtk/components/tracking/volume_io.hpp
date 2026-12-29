@@ -59,9 +59,12 @@ public:
         uint32_t group = uint32_t(-1)) const;
     /// Fallback when locate() returned -1 for a plain-double point: finds a tet intersecting the
     /// exact IEEE-754 half-ULP rounding box of `p`, preferring `group` when `group != uint32_t(-1)`.
+    /// When `exact_bary` is non-null and a tet is found, stores the exact rational barycentric
+    /// coordinates of the closest point in the tet inside the ULP box.
     std::pair<int64_t, Eigen::Vector4d> locate_within_ulp(
         const Eigen::Vector3d& p,
-        uint32_t group = uint32_t(-1)) const;
+        uint32_t group = uint32_t(-1),
+        std::array<wmtk::Rational, 4>* exact_bary = nullptr) const;
     /// Whether a tet in group set `group` holds p, its faces included, to a rounding: a point
     /// on a face between two regions is in both.
     bool in_group(const Eigen::Vector3d& p, uint32_t group) const;

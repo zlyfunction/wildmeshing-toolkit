@@ -304,7 +304,8 @@ std::pair<int64_t, std::array<wmtk::Rational, 4>> TetLocator::locate_exact(
 
 std::pair<int64_t, Eigen::Vector4d> TetLocator::locate_within_ulp(
     const Eigen::Vector3d& p,
-    const uint32_t group) const
+    const uint32_t group,
+    std::array<wmtk::Rational, 4>* const exact_bary) const
 {
     using Q = wmtk::Rational;
     if (!p.allFinite() || m_cells.empty()) return {-1, Eigen::Vector4d::Zero()};
@@ -354,6 +355,7 @@ std::pair<int64_t, Eigen::Vector4d> TetLocator::locate_within_ulp(
         if (own && group == uint32_t(-1)) continue;
         int64_t best_t = -1;
         Eigen::Vector4d best_b = Eigen::Vector4d::Zero();
+        std::array<Q, 4> best_exact = {{Q(0.), Q(0.), Q(0.), Q(0.)}};
         Q best_d2(0.);
         for (const uint32_t t : candidates) {
             if (own && m_mesh->groups[t] != group) continue;
@@ -469,17 +471,23 @@ std::pair<int64_t, Eigen::Vector4d> TetLocator::locate_within_ulp(
             if (!found_q) continue;
             if (best_t < 0 || q_d2 < best_d2) {
                 Eigen::Vector4d b;
+                std::array<Q, 4> lq;
                 for (int k = 0; k < 4; ++k) {
-                    b[k] = ((dot_q(ak[k], q_best) + ck[k]) / abs_vol).to_double();
+                    lq[k] = (dot_q(ak[k], q_best) + ck[k]) / abs_vol;
+                    b[k] = lq[k].to_double();
                 }
                 b = b.cwiseMax(0.);
                 b /= b.sum();
                 best_t = int64_t(t);
                 best_b = b;
+                best_exact = lq;
                 best_d2 = q_d2;
             }
         }
-        if (best_t >= 0) return {best_t, best_b};
+        if (best_t >= 0) {
+            if (exact_bary) *exact_bary = best_exact;
+            return {best_t, best_b};
+        }
     }
     return {-1, Eigen::Vector4d::Zero()};
 }

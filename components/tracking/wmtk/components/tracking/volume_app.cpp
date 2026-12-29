@@ -71,13 +71,14 @@ void log_stats(const VolumeMap& map)
             s.fallback_pair_convex,
             s.fallback_pair_uncollapse);
     }
-    if (s.tailed + s.uncertified > 0) {
+    if (s.tailed + s.uncertified + s.tet_uncertified > 0) {
         logger().info(
             "points stored with further terms to map back to where they came from: {} (at most "
-            "{} terms); not certified with the most terms: {}",
+            "{} terms); not certified with the most terms: {} (tet points: {})",
             s.tailed,
             s.most_terms,
-            s.uncertified);
+            s.uncertified,
+            s.tet_uncertified);
     }
     if (s.atlas_pairs + s.atlas_refused > 0) {
         logger().info(

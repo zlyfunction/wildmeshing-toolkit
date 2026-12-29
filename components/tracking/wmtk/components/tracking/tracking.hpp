@@ -253,6 +253,12 @@ nlohmann::json warnings_report(const CurveMapWarnings& w);
 /// with their counts.
 nlohmann::json stats_report(const VolumeMapStats& s);
 
+namespace detail {
+/// Internal test hook: overrides the maximum barycentric tail terms in
+/// VolumeTracking::map_points() when non-negative (-1 = default, 8 terms).
+int& max_tet_tail_terms_override();
+} // namespace detail
+
 /// A point of a tet mesh file: one of its tets -- the rows io::read_mesh gives (TetMeshData) --
 /// and barycentric coordinates with respect to its corners in file order.
 struct TetPoint

@@ -329,6 +329,7 @@ nlohmann::json stats_report(const VolumeMapStats& s)
         {"tailed", s.tailed},
         {"most_terms", s.most_terms},
         {"uncertified", s.uncertified},
+        {"tet_uncertified", s.tet_uncertified},
         {"decompositions", s.decompositions},
         {"surface_not_kept", s.surface_not_kept},
         {"inverted_ops", s.inverted_ops},
@@ -467,45 +468,44 @@ std::vector<TetPoint> VolumeTracking::map_points(
         }
         return true;
     };
-    std::vector<VolumePoint> pts(points.size());
-    for (size_t i = 0; i < points.size(); ++i) {
-        if (!valid(points[i])) continue;
-        const auto& t = from.tets[points[i].tet];
+    const auto tp_to_vp = [&](const TetMeshData& mesh, const TetPoint& tp) -> VolumePoint {
+        VolumePoint vp;
+        if (!(tp.tet < mesh.tets.size() && tp.bary.allFinite() && tp.lo.allFinite())) return vp;
+        const auto& t = mesh.tets[tp.tet];
         const bool positive_tet = volume::orient(
-                                      from.vertices[t[0]],
-                                      from.vertices[t[1]],
-                                      from.vertices[t[2]],
-                                      from.vertices[t[3]]) > 0;
+                                      mesh.vertices[t[0]],
+                                      mesh.vertices[t[1]],
+                                      mesh.vertices[t[2]],
+                                      mesh.vertices[t[3]]) > 0;
         // a low part alone is the point's one further term
-        const std::vector<Eigen::Vector4d> tail = points[i].tail.empty() && !points[i].lo.isZero(0)
-                                                      ? std::vector<Eigen::Vector4d>{points[i].lo}
-                                                      : points[i].tail;
+        const std::vector<Eigen::Vector4d> tail =
+            tp.tail.empty() && !tp.lo.isZero(0) ? std::vector<Eigen::Vector4d>{tp.lo} : tp.tail;
         if (tail.empty()) {
             Eigen::Vector3d x = Eigen::Vector3d::Zero();
-            for (int k = 0; k < 4; ++k) x += points[i].bary[k] * from.vertices[t[k]];
-            pts[i].position = x;
+            for (int k = 0; k < 4; ++k) x += tp.bary[k] * mesh.vertices[t[k]];
+            vp.position = x;
             if (positive_tet && x.allFinite() &&
                 !volume::inside(
                     x,
-                    from.vertices[t[0]],
-                    from.vertices[t[1]],
-                    from.vertices[t[2]],
-                    from.vertices[t[3]])) {
+                    mesh.vertices[t[0]],
+                    mesh.vertices[t[1]],
+                    mesh.vertices[t[2]],
+                    mesh.vertices[t[3]])) {
                 Q sum(0.);
                 bool nonneg = true;
                 for (int k = 0; k < 4; ++k) {
-                    const Q bk(points[i].bary[k]);
+                    const Q bk(tp.bary[k]);
                     if (bk.get_sign() < 0) nonneg = false;
                     sum = sum + bk;
                 }
                 if (nonneg && sum.get_sign() > 0) {
                     volume::QPoint xq = {{Q(0.), Q(0.), Q(0.)}};
                     for (int k = 0; k < 4; ++k) {
-                        const Q bk(points[i].bary[k]);
-                        for (int d = 0; d < 3; ++d) xq[d] = xq[d] + bk * Q(from.vertices[t[k]][d]);
+                        const Q bk(tp.bary[k]);
+                        for (int d = 0; d < 3; ++d) xq[d] = xq[d] + bk * Q(mesh.vertices[t[k]][d]);
                     }
                     for (int d = 0; d < 3; ++d) xq[d] = xq[d] / sum;
-                    pts[i].exact = std::make_shared<volume::QPoint>(std::move(xq));
+                    vp.exact = std::make_shared<volume::QPoint>(std::move(xq));
                 }
             }
         } else {
@@ -514,35 +514,60 @@ std::vector<TetPoint> VolumeTracking::map_points(
             Q sum(0.);
             bool nonneg = true;
             for (int k = 0; k < 4; ++k) {
-                Q bk(points[i].bary[k]);
+                Q bk(tp.bary[k]);
                 for (const auto& tl : tail) bk = bk + Q(tl[k]);
                 if (bk.get_sign() < 0) nonneg = false;
                 sum = sum + bk;
-                for (int d = 0; d < 3; ++d) xq[d] = xq[d] + bk * Q(from.vertices[t[k]][d]);
+                for (int d = 0; d < 3; ++d) xq[d] = xq[d] + bk * Q(mesh.vertices[t[k]][d]);
             }
-            if (sum.get_sign() == 0) continue;
+            if (sum.get_sign() == 0) return vp;
             for (int d = 0; d < 3; ++d) xq[d] = xq[d] / sum;
             volume::QPoint rem = xq;
-            pts[i].position = volume::to_d(rem);
-            for (int d = 0; d < 3; ++d) rem[d] = rem[d] - Q(pts[i].position[d]);
-            volume::QPoint carried = volume::to_q(pts[i].position);
+            vp.position = volume::to_d(rem);
+            for (int d = 0; d < 3; ++d) rem[d] = rem[d] - Q(vp.position[d]);
+            volume::QPoint carried = volume::to_q(vp.position);
             for (size_t l = 0; l < tail.size(); ++l) {
                 const Eigen::Vector3d term = volume::to_d(rem);
-                pts[i].tail.push_back(term);
+                vp.tail.push_back(term);
                 for (int d = 0; d < 3; ++d) {
                     rem[d] = rem[d] - Q(term[d]);
                     carried[d] = carried[d] + Q(term[d]);
                 }
             }
-            if (positive_tet && nonneg && sum.get_sign() > 0 &&
-                !in_tet_q(from, points[i].tet, carried)) {
-                pts[i].exact = std::make_shared<volume::QPoint>(std::move(xq));
+            if (positive_tet && nonneg && sum.get_sign() > 0 && !in_tet_q(mesh, tp.tet, carried)) {
+                vp.exact = std::make_shared<volume::QPoint>(std::move(xq));
             }
         }
         // its region, by the labels of the groups the file lists its tet in; else the region
         // of the tet the map finds it in
-        const auto r = m_map->region_of_groups(from.group_sets[from.groups[points[i].tet]]);
-        if (r) pts[i].region = *r;
+        const auto r = m_map->region_of_groups(mesh.group_sets[mesh.groups[tp.tet]]);
+        if (r) vp.region = *r;
+        return vp;
+    };
+    const auto store_tet_bary =
+        [](TetPoint& dst, const size_t tet, const std::array<Q, 4>& l, const size_t n_tail) {
+            dst.tet = tet;
+            dst.tail.clear();
+            dst.lo = Eigen::Vector4d::Zero();
+            std::array<Q, 4> r = l;
+            for (int k = 0; k < 4; ++k) {
+                dst.bary[k] = r[k].to_double();
+                r[k] = r[k] - Q(dst.bary[k]);
+            }
+            for (size_t n = 0; n < n_tail; ++n) {
+                Eigen::Vector4d term;
+                for (int k = 0; k < 4; ++k) {
+                    term[k] = r[k].to_double();
+                    r[k] = r[k] - Q(term[k]);
+                }
+                dst.tail.push_back(term);
+            }
+            if (!dst.tail.empty()) dst.lo = dst.tail[0];
+        };
+    std::vector<VolumePoint> pts(points.size());
+    for (size_t i = 0; i < points.size(); ++i) {
+        if (!valid(points[i])) continue;
+        pts[i] = tp_to_vp(from, points[i]);
     }
     const auto there = forward ? m_map->to_output(pts) : m_map->to_input(pts);
     // The region of each set of groups the other mesh lists tets in.
@@ -551,6 +576,8 @@ std::vector<TetPoint> VolumeTracking::map_points(
         region_of_set.push_back(m_map->region_of_groups(g).value_or(VolumePoint::kAnyRegion));
     }
     std::vector<TetPoint> out(points.size());
+    std::vector<std::optional<uint32_t>> pref_groups(points.size());
+    std::vector<std::optional<std::array<Q, 4>>> exact_bary(points.size());
     for (size_t i = 0; i < points.size(); ++i) {
         if (!valid(points[i])) continue;
         // a tet of the region the point ended in, else of a set of groups with its tet's names,
@@ -565,6 +592,7 @@ std::vector<TetPoint> VolumeTracking::map_points(
             const auto it = std::find(to.group_sets.begin(), to.group_sets.end(), names);
             if (it != to.group_sets.end()) g = uint32_t(it - to.group_sets.begin());
         }
+        pref_groups[i] = g;
         const auto [t, b] =
             g ? locate.locate(there[i].position, *g) : locate.locate(there[i].position);
         if (t < 0) {
@@ -583,25 +611,14 @@ std::vector<TetPoint> VolumeTracking::map_points(
                 }
                 const auto [te, l] = locate.locate_exact(there[i].position, x, pad, pref_group);
                 if (te < 0) continue;
-                out[i].tet = uint64_t(te);
-                std::array<Q, 4> r = l;
-                for (int k = 0; k < 4; ++k) {
-                    out[i].bary[k] = r[k].to_double();
-                    r[k] = r[k] - Q(out[i].bary[k]);
-                }
-                for (size_t n = 0; n < there[i].tail.size(); ++n) {
-                    Eigen::Vector4d term;
-                    for (int k = 0; k < 4; ++k) {
-                        term[k] = r[k].to_double();
-                        r[k] = r[k] - Q(term[k]);
-                    }
-                    out[i].tail.push_back(term);
-                }
-                if (!out[i].tail.empty()) out[i].lo = out[i].tail[0];
+                exact_bary[i] = l;
+                store_tet_bary(out[i], size_t(te), l, there[i].tail.size());
             } else {
-                const auto [tu, bu] = locate.locate_within_ulp(there[i].position, pref_group);
+                std::array<Q, 4> lu;
+                const auto [tu, bu] = locate.locate_within_ulp(there[i].position, pref_group, &lu);
                 if (tu < 0) continue;
                 out[i] = {uint64_t(tu), bu, Eigen::Vector4d::Zero(), {}};
+                exact_bary[i] = lu;
             }
             continue;
         }
@@ -659,24 +676,153 @@ std::vector<TetPoint> VolumeTracking::map_points(
             }
         }
         if (!l) continue; // out of the mesh's tets exactly: the located coordinates stand
-        out[i].tet = tet;
-        std::array<Q, 4> r = *l;
-        for (int k = 0; k < 4; ++k) {
-            out[i].bary[k] = r[k].to_double();
-            r[k] = r[k] - Q(out[i].bary[k]);
-        }
-        for (size_t n = 0; n < there[i].tail.size(); ++n) {
-            Eigen::Vector4d term;
-            for (int k = 0; k < 4; ++k) {
-                term[k] = r[k].to_double();
-                r[k] = r[k] - Q(term[k]);
+        exact_bary[i] = *l;
+        store_tet_bary(out[i], tet, *l, there[i].tail.size());
+    }
+
+    // Certify that each output TetPoint, when read back via tp_to_vp() on the input side of a
+    // subsequent map_points() call, still maps back to pts[i] within VolumeMap's source_accuracy.
+    // Storing a double VolumePoint as 4 double barycentric weights can shift its reconstructed
+    // double position by a few 1e-17 * diag; near an ultra-thin tet that shift can break the
+    // return map silently. Whenever the read-back VolumePoint fails VolumeMap::certify_images(),
+    // add exact barycentric tail terms (across all three locate branches) until it passes.
+    if (m_map->certify_enabled()) {
+        constexpr size_t kMostTetTerms = 8;
+        const auto same_vp = [](const VolumePoint& a, const VolumePoint& b) {
+            if (a.position != b.position || a.region != b.region || a.tail != b.tail) return false;
+            if (bool(a.exact) != bool(b.exact)) return false;
+            if (a.exact) {
+                for (int d = 0; d < 3; ++d) {
+                    if ((*a.exact)[d] != (*b.exact)[d]) return false;
+                }
             }
-            out[i].tail.push_back(term);
+            return true;
+        };
+        const auto ensure_exact_bary = [&](const size_t i) -> bool {
+            if (exact_bary[i]) return true;
+            volume::QPoint x = there[i].exact ? *there[i].exact : volume::to_q(there[i].position);
+            Eigen::Vector3d pad = Eigen::Vector3d::Zero();
+            if (!there[i].exact) {
+                for (const auto& tl : there[i].tail) {
+                    for (int d = 0; d < 3; ++d) {
+                        x[d] = x[d] + Q(tl[d]);
+                        pad[d] += std::abs(tl[d]);
+                    }
+                }
+            }
+            const auto coords_nonneg = [&](const size_t tet) -> std::optional<std::array<Q, 4>> {
+                const auto& tv = to.tets[tet];
+                const auto l = volume::q_barycentric(
+                    x,
+                    volume::to_q(to.vertices[tv[0]]),
+                    volume::to_q(to.vertices[tv[1]]),
+                    volume::to_q(to.vertices[tv[2]]),
+                    volume::to_q(to.vertices[tv[3]]));
+                if (!l) return std::nullopt;
+                for (const Q& c : *l) {
+                    if (c.get_sign() < 0) return std::nullopt;
+                }
+                return l;
+            };
+            if (auto l = coords_nonneg(size_t(out[i].tet))) {
+                exact_bary[i] = *l;
+                return true;
+            }
+            const uint32_t pref = pref_groups[i].value_or(to.groups[size_t(out[i].tet)]);
+            const auto [te, le] = locate.locate_exact(there[i].position, x, pad, pref);
+            if (te >= 0) {
+                out[i].tet = uint64_t(te);
+                exact_bary[i] = le;
+                return true;
+            }
+            if (!there[i].exact && there[i].tail.empty()) {
+                std::array<Q, 4> lu;
+                const auto [tu, bu] = locate.locate_within_ulp(there[i].position, pref, &lu);
+                (void)bu;
+                if (tu >= 0) {
+                    out[i].tet = uint64_t(tu);
+                    exact_bary[i] = lu;
+                    return true;
+                }
+            }
+            // Still slightly outside all tets (e.g. locate() hit via its 1e-9*size slack):
+            // clamp exact barycentric weights in the located tet to the simplex and renormalize.
+            const auto& tv = to.tets[size_t(out[i].tet)];
+            if (auto l = volume::q_barycentric(
+                    x,
+                    volume::to_q(to.vertices[tv[0]]),
+                    volume::to_q(to.vertices[tv[1]]),
+                    volume::to_q(to.vertices[tv[2]]),
+                    volume::to_q(to.vertices[tv[3]]))) {
+                Q sum(0.);
+                for (Q& c : *l) {
+                    if (c.get_sign() < 0) c = Q(0.);
+                    sum = sum + c;
+                }
+                if (sum.get_sign() > 0) {
+                    for (Q& c : *l) c = c / sum;
+                    exact_bary[i] = *l;
+                    return true;
+                }
+            }
+            return false;
+        };
+
+        std::vector<size_t> pending;
+        std::vector<VolumePoint> src_batch, rb_batch;
+        for (size_t i = 0; i < points.size(); ++i) {
+            if (!valid(points[i]) || out[i].tet == kNoId || !there[i].position.allFinite()) {
+                continue;
+            }
+            VolumePoint rb = tp_to_vp(to, out[i]);
+            if (same_vp(rb, there[i])) continue;
+            pending.push_back(i);
+            src_batch.push_back(pts[i]);
+            rb_batch.push_back(std::move(rb));
         }
-        // its low part: the first term, which bary + lo is to 106 bits
-        if (!out[i].tail.empty()) out[i].lo = out[i].tail[0];
+        const int override_terms = detail::max_tet_tail_terms_override();
+        const size_t cap_terms = override_terms >= 0 ? size_t(override_terms) : kMostTetTerms;
+        size_t tet_uncertified_count = 0;
+        while (!pending.empty()) {
+            const std::vector<char> ok = m_map->certify_images(src_batch, rb_batch, forward);
+            std::vector<size_t> next_pending;
+            std::vector<VolumePoint> next_src, next_rb;
+            for (size_t m = 0; m < pending.size(); ++m) {
+                if (ok[m]) continue;
+                const size_t i = pending[m];
+                const size_t max_terms = override_terms >= 0
+                                             ? cap_terms
+                                             : std::max<size_t>(cap_terms, there[i].tail.size());
+                if (out[i].tail.size() >= max_terms || !ensure_exact_bary(i)) {
+                    ++tet_uncertified_count;
+                    continue;
+                }
+                store_tet_bary(out[i], size_t(out[i].tet), *exact_bary[i], out[i].tail.size() + 1);
+                next_pending.push_back(i);
+                next_src.push_back(pts[i]);
+                next_rb.push_back(tp_to_vp(to, out[i]));
+            }
+            pending = std::move(next_pending);
+            src_batch = std::move(next_src);
+            rb_batch = std::move(next_rb);
+        }
+        if (tet_uncertified_count > 0) {
+            m_map->record_tet_uncertified(tet_uncertified_count);
+            logger().warn(
+                "volume tracking: {} output TetPoint(s) could not be certified after barycentric "
+                "tail escalation",
+                tet_uncertified_count);
+        }
     }
     return out;
 }
+
+namespace detail {
+int& max_tet_tail_terms_override()
+{
+    static int value = -1;
+    return value;
+}
+} // namespace detail
 
 } // namespace wmtk::components::tracking

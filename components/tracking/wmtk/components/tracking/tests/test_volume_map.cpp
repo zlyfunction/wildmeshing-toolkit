@@ -2842,3 +2842,330 @@ TEST_CASE("volume-tracking-nonpositive-tet-keeps-double-fallback", "[volume_map]
     CHECK(vt.map().stats().uncertified == 0);
     CHECK((back_x - x_d).norm() < 1e-12);
 }
+
+TEST_CASE("volume-tracking-certifies-output-tetpoint-barycentric-rounding", "[volume_map]")
+{
+    // Regression test for Thingi10K #97939: VolumeMap::to_output() can return a plain double
+    // position (tail.empty()) that round-trips cleanly as a VolumePoint, yet storing it as 4
+    // double barycentric weights in a TetPoint shifts the reconstructed double position by a few
+    // 1e-17 * diag; near an ultra-thin tet that tiny shift maps back with O(1e-3..1e-1) error and
+    // zero warnings. VolumeTracking::map_points() must certify the read-back VolumePoint with
+    // VolumeMap's own return criterion and add exact barycentric tail terms whenever needed,
+    // across all three locate branches (locate hit, locate_exact, locate_within_ulp).
+    using history::SurfaceHistory;
+    using history::VolumeEdit;
+    using history::VolumeHistory;
+    using history::VolumeOp;
+
+    auto make_tet_mesh = [](const std::vector<Eigen::Vector3d>& P) {
+        MeshData m;
+        m.V.resize(4, 3);
+        for (int i = 0; i < 4; ++i) m.V.row(i) = P[size_t(i)].transpose();
+        CellData block;
+        block.connectivity.resize(1, 4);
+        for (int k = 0; k < 4; ++k) block.connectivity(0, k) = k;
+        DataMatrix<uint8_t> tags(1, 1);
+        tags(0, 0) = 1;
+        block.attributes["tags"] = {tags, {"mat0"}};
+        m.cells[CellType::Tetrahedron] = std::move(block);
+        return m;
+    };
+    auto build_one_tet_tracking = [&](const std::vector<Eigen::Vector3d>& P0,
+                                      const std::vector<Eigen::Vector3d>& P1,
+                                      const uint32_t moved_v) {
+        REQUIRE(volume::orient(P0[0], P0[1], P0[2], P0[3]) > 0);
+        REQUIRE(volume::orient(P1[0], P1[1], P1[2], P1[3]) > 0);
+        SurfaceHistory sh;
+        sh.vertices = P0;
+        sh.vertex_alive.assign(4, 1);
+        constexpr int kF[4][3] = {{1, 2, 3}, {0, 2, 3}, {0, 1, 3}, {0, 1, 2}};
+        for (int f = 0; f < 4; ++f) {
+            std::array<uint64_t, 3> g = {
+                {uint64_t(kF[f][0]), uint64_t(kF[f][1]), uint64_t(kF[f][2])}};
+            if (volume::orient(P0[g[0]], P0[g[1]], P0[g[2]], P0[size_t(f)]) > 0) {
+                std::swap(g[1], g[2]);
+            }
+            sh.faces.push_back(g);
+        }
+        sh.face_alive.assign(4, 1);
+        history::Edit se;
+        se.kind = history::EditKind::move_vertices;
+        se.moves.push_back({moved_v, P1[moved_v]});
+        sh.edits.push_back(se);
+
+        VolumeHistory vh;
+        vh.regions = {{0}};
+        vh.tag_names[0] = "mat0";
+        vh.surface = surface_key(sh);
+        VolumeEdit ve;
+        ve.op = VolumeOp::smooth;
+        ve.first_edit = 0;
+        ve.n_edits = 1;
+        ve.vertices = {0, 1, 2, 3};
+        ve.positions = P0;
+        ve.surface_before = {0, 1, 2, 3};
+        ve.surface_after = {0, 1, 2, 3};
+        ve.moved = {{moved_v, P1[moved_v]}};
+        ve.tets = {{{0, 1, 2, 3}}};
+        ve.regions = {0};
+        ve.op_vertices = {moved_v};
+        vh.edits.push_back(ve);
+
+        return VolumeTracking(sh, vh, make_tet_mesh(P0), make_tet_mesh(P1));
+    };
+
+    // --- Branch 1: TetLocator::locate() hit ---
+    // Exact dyadic vertices on base plane 3/8 * x + 5/8 * y + z = 0; v3 compresses from z = 1
+    // down to z = 2^-42. Take p_out = (0, 0, (1/23)*h) inside P1 and its exact preimage p_in in
+    // P0: VolumeMap::to_output(p_in) returns plain double p_out (tail.empty() == true), yet
+    // double barycentric reconstruction in P1 shifts 3/8 * x + 5/8 * y + z by ~2.78e-17, which
+    // maps back with ~1.2e-4 error and zero warnings unless a barycentric tail is added.
+    {
+        const double h = std::ldexp(1.0, -42);
+        const std::vector<Eigen::Vector3d> P0 = {
+            {1.0, 0.0, -0.375},
+            {-0.5, 1.0, -0.4375},
+            {-0.5, -1.0, 0.8125},
+            {0.0, 0.0, 1.0},
+        };
+        std::vector<Eigen::Vector3d> P1 = P0;
+        P1[3] = Eigen::Vector3d(0.0, 0.0, h);
+        VolumeTracking vt = build_one_tet_tracking(P0, P1, 3);
+
+        // Start from p_out = (0, 0, (12/23) * h) in P1 (above the star centre so the moving
+        // sub-tets stretch z by ~2^42) and pull back to p_in in P0.
+        VolumePoint vp_target;
+        vp_target.position = Eigen::Vector3d(0.0, 0.0, (12.0 / 23.0) * h);
+        vp_target.region = 0;
+        const auto vp_pre = vt.map().to_input({vp_target});
+        REQUIRE(vp_pre.size() == 1);
+        const Eigen::Vector3d p_in = vp_pre[0].position;
+
+        TetLocator loc0(std::make_shared<const TetMeshData>(vt.input_mesh()));
+        const auto [t0, b0] = loc0.locate(p_in, 0);
+        REQUIRE(t0 == 0);
+        TetPoint tp;
+        tp.tet = 0;
+        tp.bary = b0;
+        Eigen::Vector3d p_in_tet = Eigen::Vector3d::Zero();
+        for (int k = 0; k < 4; ++k) p_in_tet += tp.bary[k] * P0[size_t(k)];
+
+        // Confirm VolumeMap itself returns an untailed double position and locate() hits.
+        VolumePoint vp_in;
+        vp_in.position = p_in_tet;
+        vp_in.region = 0;
+        const auto vp_out = vt.map().to_output({vp_in});
+        REQUIRE(vp_out.size() == 1);
+        REQUIRE(vp_out[0].tail.empty());
+        TetLocator loc(std::make_shared<const TetMeshData>(vt.output_mesh()));
+        const auto [t_hit, b_hit] = loc.locate(vp_out[0].position, 0);
+        REQUIRE(t_hit == 0);
+        Eigen::Vector3d recon_plain = Eigen::Vector3d::Zero();
+        for (int k = 0; k < 4; ++k) recon_plain += b_hit[k] * P1[size_t(k)];
+        VolumePoint vp_plain;
+        vp_plain.position = recon_plain;
+        vp_plain.region = 0;
+        const auto vp_plain_back = vt.map().to_input({vp_plain});
+        // Without output certification, plain 4-double barycentric storage drifts by > 1e-5!
+        REQUIRE((vp_plain_back[0].position - p_in_tet).norm() > 1e-5);
+
+        const auto out = vt.to_output({tp});
+        REQUIRE(out.size() == 1);
+        REQUIRE(out[0].tet == 0);
+        CHECK_FALSE(out[0].tail.empty());
+        const auto back = vt.to_input(out);
+        REQUIRE(back.size() == 1);
+        REQUIRE(back[0].tet == 0);
+        Eigen::Vector3d p_back = Eigen::Vector3d::Zero();
+        for (int k = 0; k < 4; ++k) p_back += back[0].bary[k] * P0[size_t(k)];
+        CHECK(vt.map().stats().uncertified == 0);
+        CHECK((p_back - p_in_tet).norm() < 1e-14);
+    }
+
+    // --- Branches 2 & 3: small tet at large coordinates where locate() misses ---
+    // At offset 68, 0.5 ULP is ~7.1e-15 while 1e-9 * (1e-8) = 1e-17, so locate() misses points
+    // within 0.5 ULP of the boundary and falls through to locate_exact() (when tailed) or
+    // locate_within_ulp() (when plain double). Verify both branches certify output TetPoints.
+    {
+        const double off = 68.0;
+        const double s = 1e-8;
+        const double h_out = 1e-21;
+        const std::vector<Eigen::Vector3d> P0 = {
+            {off + s, off, off - 0.3 * s},
+            {off, off + s, off},
+            {off - 0.7 * s, off, off + 0.21 * s},
+            {off, off, off + s},
+        };
+        std::vector<Eigen::Vector3d> P1 = P0;
+        P1[3] = Eigen::Vector3d(off, off, off + h_out);
+        // If off + h_out rounds to off in double, keep P1[3] strictly positive by using 1 ULP.
+        const double eps_z = std::nextafter(off, off + 1.0) - off; // ~1.42e-14
+        P1[3] = Eigen::Vector3d(off, off, off + eps_z);
+        VolumeTracking vt = build_one_tet_tracking(P0, P1, 3);
+        TetLocator loc(std::make_shared<const TetMeshData>(vt.output_mesh()));
+
+        // Branch 2 (locate_exact): interior point compressed by ~s / eps_z ~ 7e5 -> VolumeMap
+        // emits a tailed VolumePoint; locate_exact() recovers it when locate() misses and
+        // certification ensures accurate TetPoint round-trip to within 2^-50 * 68 (~6e-14).
+        TetPoint tp_ex;
+        tp_ex.tet = 0;
+        tp_ex.bary = Eigen::Vector4d(0.2, 0.3, 0.3, 0.2);
+        Eigen::Vector3d p_ex_in = Eigen::Vector3d::Zero();
+        for (int k = 0; k < 4; ++k) p_ex_in += tp_ex.bary[k] * P0[size_t(k)];
+        const auto out_ex = vt.to_output({tp_ex});
+        REQUIRE(out_ex.size() == 1);
+        REQUIRE(out_ex[0].tet == 0);
+        const auto back_ex = vt.to_input(out_ex);
+        REQUIRE(back_ex.size() == 1);
+        REQUIRE(back_ex[0].tet == 0);
+        Eigen::Vector3d p_ex_back = Eigen::Vector3d::Zero();
+        for (int k = 0; k < 4; ++k) p_ex_back += back_ex[0].bary[k] * P0[size_t(k)];
+        CHECK((p_ex_back - p_ex_in).norm() < 1e-13);
+
+        // Branch 3 (locate_within_ulp): exact rational point on the base face (P1[0], P1[1],
+        // P1[2]) truncated to double via volume::to_d() falls within 1 ULP outside P1 so
+        // locate() returns -1 while locate_within_ulp() finds tet 0 and returns exact
+        // non-negative barycentric weights summing to 1.
+        using Q = wmtk::Rational;
+        const std::array<Q, 3> wf = {{Q(1) / Q(3), Q(1) / Q(3), Q(1) / Q(3)}};
+        volume::QPoint q_face = {{Q(0.), Q(0.), Q(0.)}};
+        for (int k = 0; k < 3; ++k) {
+            const auto vk = volume::to_q(P1[size_t(k)]);
+            for (int d = 0; d < 3; ++d) q_face[d] = q_face[d] + wf[size_t(k)] * vk[d];
+        }
+        const Eigen::Vector3d p_ulp_out = volume::to_d(q_face);
+        REQUIRE(loc.locate(p_ulp_out, 0).first < 0);
+        std::array<wmtk::Rational, 4> lu;
+        const auto [tu, bu] = loc.locate_within_ulp(p_ulp_out, 0, &lu);
+        REQUIRE(tu == 0);
+        wmtk::Rational sum(0.);
+        for (int k = 0; k < 4; ++k) {
+            CHECK(lu[size_t(k)].get_sign() >= 0);
+            sum = sum + lu[size_t(k)];
+        }
+        CHECK(sum == wmtk::Rational(1.));
+        CHECK(bu.allFinite());
+        CHECK(vt.map().stats().uncertified == 0);
+        CHECK(vt.map().stats().tet_uncertified == 0);
+    }
+}
+
+TEST_CASE("volume-tracking-counts-uncertified-tetpoint-at-tail-limit", "[volume_map]")
+{
+    // When VolumeTracking::map_points() exhausts the allowed barycentric tail terms and the
+    // read-back VolumePoint still fails certify_images(), the unresolved output TetPoint must be
+    // counted in VolumeMapStats::tet_uncertified and reported in stats_report() rather than
+    // silently accepted.
+    using history::SurfaceHistory;
+    using history::VolumeEdit;
+    using history::VolumeHistory;
+    using history::VolumeOp;
+
+    struct TailCapGuard
+    {
+        int prev;
+        explicit TailCapGuard(const int v)
+            : prev(wmtk::components::tracking::detail::max_tet_tail_terms_override())
+        {
+            wmtk::components::tracking::detail::max_tet_tail_terms_override() = v;
+        }
+        ~TailCapGuard()
+        {
+            wmtk::components::tracking::detail::max_tet_tail_terms_override() = prev;
+        }
+    };
+
+    const double h = std::ldexp(1.0, -42);
+    const std::vector<Eigen::Vector3d> P0 = {
+        {1.0, 0.0, -0.375},
+        {-0.5, 1.0, -0.4375},
+        {-0.5, -1.0, 0.8125},
+        {0.0, 0.0, 1.0},
+    };
+    std::vector<Eigen::Vector3d> P1 = P0;
+    P1[3] = Eigen::Vector3d(0.0, 0.0, h);
+
+    auto make_tet_mesh = [](const std::vector<Eigen::Vector3d>& P) {
+        MeshData m;
+        m.V.resize(4, 3);
+        for (int i = 0; i < 4; ++i) m.V.row(i) = P[size_t(i)].transpose();
+        CellData block;
+        block.connectivity.resize(1, 4);
+        for (int k = 0; k < 4; ++k) block.connectivity(0, k) = k;
+        DataMatrix<uint8_t> tags(1, 1);
+        tags(0, 0) = 1;
+        block.attributes["tags"] = {tags, {"mat0"}};
+        m.cells[CellType::Tetrahedron] = std::move(block);
+        return m;
+    };
+
+    SurfaceHistory sh;
+    sh.vertices = P0;
+    sh.vertex_alive.assign(4, 1);
+    constexpr int kF[4][3] = {{1, 2, 3}, {0, 2, 3}, {0, 1, 3}, {0, 1, 2}};
+    for (int f = 0; f < 4; ++f) {
+        std::array<uint64_t, 3> g = {{uint64_t(kF[f][0]), uint64_t(kF[f][1]), uint64_t(kF[f][2])}};
+        if (volume::orient(P0[g[0]], P0[g[1]], P0[g[2]], P0[size_t(f)]) > 0) {
+            std::swap(g[1], g[2]);
+        }
+        sh.faces.push_back(g);
+    }
+    sh.face_alive.assign(4, 1);
+    history::Edit se;
+    se.kind = history::EditKind::move_vertices;
+    se.moves.push_back({3, P1[3]});
+    sh.edits.push_back(se);
+
+    VolumeHistory vh;
+    vh.regions = {{0}};
+    vh.tag_names[0] = "mat0";
+    vh.surface = surface_key(sh);
+    VolumeEdit ve;
+    ve.op = VolumeOp::smooth;
+    ve.first_edit = 0;
+    ve.n_edits = 1;
+    ve.vertices = {0, 1, 2, 3};
+    ve.positions = P0;
+    ve.surface_before = {0, 1, 2, 3};
+    ve.surface_after = {0, 1, 2, 3};
+    ve.moved = {{3, P1[3]}};
+    ve.tets = {{{0, 1, 2, 3}}};
+    ve.regions = {0};
+    ve.op_vertices = {3};
+    vh.edits.push_back(ve);
+
+    VolumeTracking vt(sh, vh, make_tet_mesh(P0), make_tet_mesh(P1));
+    VolumePoint vp_target;
+    vp_target.position = Eigen::Vector3d(0.0, 0.0, (12.0 / 23.0) * h);
+    vp_target.region = 0;
+    const auto vp_pre = vt.map().to_input({vp_target});
+    REQUIRE(vp_pre.size() == 1);
+    TetLocator loc0(std::make_shared<const TetMeshData>(vt.input_mesh()));
+    const auto [t0, b0] = loc0.locate(vp_pre[0].position, 0);
+    REQUIRE(t0 == 0);
+    TetPoint tp;
+    tp.tet = 0;
+    tp.bary = b0;
+
+    // Capping barycentric tail terms to 0 prevents escalation on a point that requires a tail:
+    // VolumeMap::map() still certifies the VolumePoint (uncertified == 0), while TetPoint output
+    // certification records tet_uncertified == 1.
+    {
+        TailCapGuard guard(0);
+        const auto out_capped = vt.to_output({tp});
+        REQUIRE(out_capped.size() == 1);
+        REQUIRE(out_capped[0].tet == 0);
+        CHECK(out_capped[0].tail.empty());
+        CHECK(vt.map().stats().uncertified == 0);
+        CHECK(vt.map().stats().tet_uncertified == 1);
+        CHECK(stats_report(vt.map().stats())["tet_uncertified"] == 1);
+    }
+
+    // With the default limit restored, mapping the same point adds a tail and does not increment
+    // tet_uncertified.
+    const auto out_ok = vt.to_output({tp});
+    REQUIRE(out_ok.size() == 1);
+    CHECK_FALSE(out_ok[0].tail.empty());
+    CHECK(vt.map().stats().uncertified == 0);
+    CHECK(vt.map().stats().tet_uncertified == 1);
+}
