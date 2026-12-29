@@ -2540,3 +2540,305 @@ TEST_CASE("volume-map-app-locates-small-tet-375264", "[volume_map]")
     CHECK(report_plain.at("located") == 200);
     CHECK(report_plain.at("regions_kept") == 200);
 }
+
+TEST_CASE("volume-tracking-exact-input-on-rounding-outside-tet-91658", "[volume_map]")
+{
+    // Regression test from Thingi10K 91658 refine (tet 7980): a valid TetPoint very close to a
+    // slanted outer face (bary[1] = 5.3e-16) can have its double-accumulated position (or
+    // rounded position + tail) land slightly outside its own tet, causing VolumeMap to see an
+    // out-of-mesh point and fail to move or fail certification. VolumeTracking::map_points()
+    // checks exact containment in the point's own tet and passes VolumePoint::exact when
+    // rounding pushed it outside, and uses there[i].exact on the output side when locate() hits.
+    using history::SurfaceHistory;
+    using history::VolumeEdit;
+    using history::VolumeHistory;
+    using history::VolumeOp;
+    using Q = wmtk::Rational;
+
+    const std::vector<Eigen::Vector3d> P0 = {
+        {-0x1.f0cea361cf61cp+2, 0x1.a104822c7f052p+4, 0x1.417bb7c7eebf7p+0},
+        {-0x1.7154ad715d91ep+2, 0x1.a8104da8c1a3cp+4, 0x0p+0},
+        {-0x1.20202df7ec43bp+3, 0x1.9b795acd14dd2p+4, 0x0p+0},
+        {-0x1.cf2e9df81673bp+2, 0x1.b9c65216b3158p+4, 0x0p+0},
+    };
+    // Shrink v0 slightly toward v1 so P1 is strictly inside P0 and the slanted face (v0,v2,v3)
+    // moves inward; an unmoved point just outside (v0,v2,v3) of P0 stays outside P1 too.
+    std::vector<Eigen::Vector3d> P1 = P0;
+    P1[0] = P0[0] + 0.1 * (P0[1] - P0[0]);
+    REQUIRE(volume::orient(P0[0], P0[1], P0[2], P0[3]) > 0);
+    REQUIRE(volume::orient(P1[0], P1[1], P1[2], P1[3]) > 0);
+
+    auto make_mesh = [](const std::vector<Eigen::Vector3d>& P) {
+        MeshData m;
+        m.V.resize(4, 3);
+        for (int i = 0; i < 4; ++i) m.V.row(i) = P[size_t(i)].transpose();
+        CellData block;
+        block.connectivity.resize(1, 4);
+        for (int k = 0; k < 4; ++k) block.connectivity(0, k) = k;
+        DataMatrix<uint8_t> tags(1, 1);
+        tags(0, 0) = 1;
+        block.attributes["tags"] = {tags, {"mat0"}};
+        m.cells[CellType::Tetrahedron] = std::move(block);
+        return m;
+    };
+
+    SurfaceHistory sh;
+    sh.vertices = P0;
+    sh.vertex_alive.assign(4, 1);
+    constexpr int kF[4][3] = {{1, 2, 3}, {0, 2, 3}, {0, 1, 3}, {0, 1, 2}};
+    for (int f = 0; f < 4; ++f) {
+        std::array<uint64_t, 3> g = {{uint64_t(kF[f][0]), uint64_t(kF[f][1]), uint64_t(kF[f][2])}};
+        if (volume::orient(P0[g[0]], P0[g[1]], P0[g[2]], P0[size_t(f)]) > 0) std::swap(g[1], g[2]);
+        sh.faces.push_back(g);
+    }
+    sh.face_alive.assign(4, 1);
+    history::Edit se;
+    se.kind = history::EditKind::move_vertices;
+    se.moves.push_back({0, P1[0]});
+    sh.edits.push_back(se);
+
+    VolumeHistory vh;
+    vh.regions = {{0}};
+    vh.tag_names[0] = "mat0";
+    vh.surface = surface_key(sh);
+    VolumeEdit ve;
+    ve.op = VolumeOp::smooth;
+    ve.first_edit = 0;
+    ve.n_edits = 1;
+    ve.vertices = {0, 1, 2, 3};
+    ve.positions = P0;
+    ve.surface_before = {0, 1, 2, 3};
+    ve.surface_after = {0, 1, 2, 3};
+    ve.moved = {{0, P1[0]}};
+    ve.tets = {{{0, 1, 2, 3}}};
+    ve.regions = {0};
+    ve.op_vertices = {0};
+    vh.edits.push_back(ve);
+
+    VolumeTracking vt(sh, vh, make_mesh(P0), make_mesh(P1));
+    auto exact_pos_of = [&](const TetPoint& tp) -> volume::QPoint {
+        volume::QPoint xq = {{Q(0.), Q(0.), Q(0.)}};
+        Q sum(0.);
+        for (int k = 0; k < 4; ++k) {
+            Q bk(tp.bary[k]);
+            for (const auto& tl : tp.tail) bk = bk + Q(tl[k]);
+            sum = sum + bk;
+            for (int d = 0; d < 3; ++d) xq[d] = xq[d] + bk * Q(P0[size_t(k)][d]);
+        }
+        for (int d = 0; d < 3; ++d) xq[d] = xq[d] / sum;
+        return xq;
+    };
+    auto check_matches_exact_map = [&](const TetPoint& tp) {
+        VolumePoint vp;
+        vp.exact = std::make_shared<volume::QPoint>(exact_pos_of(tp));
+        vp.position = volume::to_d(*vp.exact);
+        vp.region = 0;
+        const auto ref = vt.map().to_output({vp});
+        REQUIRE(ref.size() == 1);
+        const auto out = vt.to_output({tp});
+        REQUIRE(out.size() == 1);
+        REQUIRE(out[0].tet == 0);
+        Eigen::Vector3d out_pos = Eigen::Vector3d::Zero();
+        for (int k = 0; k < 4; ++k) out_pos += out[0].bary[k] * P1[size_t(k)];
+        CHECK((out_pos - ref[0].position).norm() < 1e-13);
+        const auto back = vt.to_input(out);
+        REQUIRE(back[0].tet == 0);
+        CHECK((back[0].bary - tp.bary).norm() < 1e-14);
+        return ref[0];
+    };
+
+    // Case 1 (empty tail): double-accumulated bary * V lands outside tet 7980.
+    TetPoint tp_plain;
+    tp_plain.tet = 0;
+    tp_plain.bary = Eigen::Vector4d(
+        0x1.999999999999ap-3,
+        0x1.318631e32a80dp-51,
+        0x1.3333333333333p-2,
+        0x1.ffffffffffff7p-2);
+    Eigen::Vector3d x_double = Eigen::Vector3d::Zero();
+    for (int k = 0; k < 4; ++k) x_double += tp_plain.bary[k] * P0[size_t(k)];
+    REQUIRE_FALSE(volume::inside(x_double, P0[0], P0[1], P0[2], P0[3]));
+    check_matches_exact_map(tp_plain);
+
+    // Case 2 (non-empty tail): 106-bit position + tail[0] still rounds outside tet 7980.
+    TetPoint tp_tail;
+    tp_tail.tet = 0;
+    tp_tail.bary = Eigen::Vector4d(0.1, 0.0, 0.3, 0.6);
+    tp_tail.lo = Eigen::Vector4d(0.0, 1e-35, 0.0, -1e-35);
+    tp_tail.tail = {tp_tail.lo};
+    check_matches_exact_map(tp_tail);
+
+    // Case 3 (on a slanted outer face where VolumeMap keeps there[i].exact while locate() hits):
+    bool hit_exact_output = false;
+    for (int zero_k : {1, 2, 3}) {
+        TetPoint tp_face;
+        tp_face.tet = 0;
+        tp_face.bary = Eigen::Vector4d(0.2, 0.3, 0.3, 0.2);
+        tp_face.bary[zero_k] = 0.0;
+        tp_face.bary /= tp_face.bary.sum();
+        const auto ref_face = check_matches_exact_map(tp_face);
+        if (ref_face.exact != nullptr) {
+            hit_exact_output = true;
+            break;
+        }
+    }
+    REQUIRE(hit_exact_output);
+
+    CHECK(vt.map().stats().uncertified == 0);
+}
+
+TEST_CASE("volume-tracking-nonpositive-tet-keeps-double-fallback", "[volume_map]")
+{
+    // Regression test for tracking-example-simwild-volume: when an unrounded vertex causes a tet
+    // in the double .msh file to be inverted (volume::orient <= 0) across a region interface
+    // while the exact history tet is positive, a barycentric point of that inverted file tet can
+    // have its exact combination xq land on the other region's side. Passing VolumePoint::exact
+    // would disable VolumeMap's locate_at_doubles() fallback and skip the exact-position edit,
+    // failing certification. VolumeTracking::map_points() must only set VolumePoint::exact when
+    // the file tet has strictly positive exact volume (volume::orient > 0).
+    using history::SurfaceHistory;
+    using history::VolumeEdit;
+    using history::VolumeHistory;
+    using history::VolumeOp;
+    using Q = wmtk::Rational;
+
+    // Interface plane x + y + z = 1: v0=(1,0,0), v1=(0,1,0), v2=(0,0,1).
+    // v3=(0,0,0) is region 0 (x+y+z < 1); v4=(1,1,1) is region 1 (x+y+z > 1).
+    // v5_double=(1/3,1/3,1/3) has sum 1 - 1.11e-16 < 1, inverting tet (0,1,2,5) in doubles,
+    // whereas v5_exact=(1/3,1/3,1/3 + 1e-15) has sum > 1 so all 5 tets are positive exactly.
+    const std::vector<Eigen::Vector3d> P0 = {
+        {1.0, 0.0, 0.0}, // 0
+        {0.0, 1.0, 0.0}, // 1
+        {0.0, 0.0, 1.0}, // 2
+        {0.0, 0.0, 0.0}, // 3 (region 0 apex)
+        {1.0, 1.0, 1.0}, // 4 (region 1 apex)
+        {1.0 / 3.0, 1.0 / 3.0, 1.0 / 3.0}, // 5 (unrounded in exact history)
+    };
+    const history::ExactPoint v5_exact = {{Q(1) / Q(3), Q(1) / Q(3), Q(1) / Q(3) + Q(1e-15)}};
+    const Eigen::Vector3d v0_moved(0.8, 0.0, 0.0);
+    const Eigen::Vector3d v5_moved(0.45, 0.45, 0.45);
+    std::vector<Eigen::Vector3d> P1 = P0;
+    P1[0] = v0_moved;
+    std::vector<Eigen::Vector3d> P2 = P1;
+    P2[5] = v5_moved;
+
+    // Tets (positively oriented in exact geometry):
+    //   0: (0, 2, 1, 3) region 0
+    //   1: (0, 1, 2, 5) region 1  (inverted in P0 doubles!)
+    //   2: (0, 1, 5, 4) region 1
+    //   3: (1, 2, 5, 4) region 1
+    //   4: (2, 0, 5, 4) region 1
+    const std::vector<std::array<uint32_t, 4>> T = {
+        {{0, 2, 1, 3}},
+        {{0, 1, 2, 5}},
+        {{0, 1, 5, 4}},
+        {{1, 2, 5, 4}},
+        {{2, 0, 5, 4}},
+    };
+    const std::vector<uint32_t> R = {0, 1, 1, 1, 1};
+    REQUIRE(volume::orient(P0[0], P0[1], P0[2], P0[5]) < 0);
+    REQUIRE(volume::orient(P2[0], P2[1], P2[2], P2[5]) > 0);
+
+    auto make_mesh = [&](const std::vector<Eigen::Vector3d>& P) {
+        MeshData m;
+        m.V.resize(Eigen::Index(P.size()), 3);
+        for (size_t i = 0; i < P.size(); ++i) m.V.row(Eigen::Index(i)) = P[i].transpose();
+        CellData block;
+        block.connectivity.resize(Eigen::Index(T.size()), 4);
+        DataMatrix<uint8_t> tags(Eigen::Index(T.size()), 2);
+        tags.setZero();
+        for (size_t i = 0; i < T.size(); ++i) {
+            for (int k = 0; k < 4; ++k) block.connectivity(Eigen::Index(i), k) = T[i][size_t(k)];
+            tags(Eigen::Index(i), Eigen::Index(R[i])) = 1;
+        }
+        block.attributes["tags"] = {tags, {"mat0", "mat1"}};
+        m.cells[CellType::Tetrahedron] = std::move(block);
+        return m;
+    };
+
+    // Track interface face (0, 1, 2) + outer faces of the 2-region prism.
+    SurfaceHistory sh;
+    sh.vertices = P0;
+    sh.vertex_alive.assign(P0.size(), 1);
+    sh.faces = {
+        {{0, 1, 2}},
+        {{0, 2, 3}},
+        {{2, 1, 3}},
+        {{1, 0, 3}},
+        {{0, 1, 4}},
+        {{1, 2, 4}},
+        {{2, 0, 4}},
+    };
+    sh.face_alive.assign(sh.faces.size(), 1);
+    history::Edit se0;
+    se0.kind = history::EditKind::move_vertices;
+    se0.moves.push_back({0, v0_moved});
+    sh.edits.push_back(se0);
+    history::Edit se1;
+    se1.kind = history::EditKind::move_vertices;
+    se1.moves.push_back({5, v5_moved});
+    sh.edits.push_back(se1);
+
+    VolumeHistory vh;
+    vh.regions = {{0}, {1}};
+    vh.tag_names[0] = "mat0";
+    vh.tag_names[1] = "mat1";
+    vh.surface = surface_key(sh);
+    // VolumeEdit 0: smooth v0 -> v0_moved while v5 is still at exact v5_exact (shifts the
+    // interface downward across xq, so an edit-0 skip lands xq deep inside region 1 for edit 1!).
+    {
+        VolumeEdit ve;
+        ve.op = VolumeOp::smooth;
+        ve.first_edit = 0;
+        ve.n_edits = 1;
+        ve.vertices = {0, 1, 2, 3, 4, 5};
+        ve.positions = P0;
+        ve.exact[5] = v5_exact;
+        ve.surface_before = {0, 1, 2, 3, 4, 5};
+        ve.surface_after = {0, 1, 2, 3, 4, 5};
+        ve.moved = {{0, v0_moved}};
+        ve.tets = T;
+        ve.regions = R;
+        ve.op_vertices = {0};
+        vh.edits.push_back(ve);
+    }
+    // VolumeEdit 1: smooth v5 from v5_exact -> v5_moved in region 1.
+    {
+        VolumeEdit ve;
+        ve.op = VolumeOp::smooth;
+        ve.first_edit = 1;
+        ve.n_edits = 1;
+        ve.vertices = {0, 1, 2, 4, 5};
+        ve.positions = {P1[0], P1[1], P1[2], P1[4], P1[5]};
+        ve.exact[4] = v5_exact;
+        ve.surface_before = {0, 1, 2, 4, 5};
+        ve.surface_after = {0, 1, 2, 4, 5};
+        ve.moved = {{4, v5_moved}};
+        ve.tets = {{{0, 1, 2, 4}}, {{0, 1, 4, 3}}, {{1, 2, 4, 3}}, {{2, 0, 4, 3}}};
+        ve.regions = {1, 1, 1, 1};
+        ve.op_vertices = {4};
+        vh.edits.push_back(ve);
+    }
+
+    VolumeTracking vt(sh, vh, make_mesh(P0), make_mesh(P2));
+    // Tet 1 = (0, 1, 2, 5) is inverted in P0 doubles; with bary = (0.3, 0.3, 0.0, 0.4),
+    // double x rounds slightly outside tet 1 (sum(x) > 1, inside positive region-1 tets),
+    // while exact xq has sum(xq) < 1 (on the region-0 side).
+    TetPoint tp;
+    tp.tet = 1;
+    tp.bary = Eigen::Vector4d(0.3, 0.3, 0.0, 0.4);
+    Eigen::Vector3d x_d = Eigen::Vector3d::Zero();
+    for (int k = 0; k < 4; ++k) x_d += tp.bary[k] * P0[T[1][size_t(k)]];
+    REQUIRE_FALSE(volume::inside(x_d, P0[0], P0[1], P0[2], P0[5]));
+
+    const auto out = vt.to_output({tp});
+    REQUIRE(out.size() == 1);
+    REQUIRE(out[0].tet != kNoId);
+    const auto back = vt.to_input(out);
+    REQUIRE(back.size() == 1);
+    REQUIRE(back[0].tet != kNoId);
+    Eigen::Vector3d back_x = Eigen::Vector3d::Zero();
+    for (int k = 0; k < 4; ++k) back_x += back[0].bary[k] * P0[T[back[0].tet][size_t(k)]];
+    CHECK(vt.map().stats().uncertified == 0);
+    CHECK((back_x - x_d).norm() < 1e-12);
+}

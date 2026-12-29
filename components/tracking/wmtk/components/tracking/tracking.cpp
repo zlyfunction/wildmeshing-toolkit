@@ -452,10 +452,30 @@ std::vector<TetPoint> VolumeTracking::map_points(
         return p.tet < from.tets.size() && p.bary.allFinite() && p.lo.allFinite();
     };
     using Q = wmtk::Rational;
+    const auto in_tet_q =
+        [](const TetMeshData& mesh, const uint64_t tet_idx, const volume::QPoint& x) -> bool {
+        const auto& tv = mesh.tets[tet_idx];
+        const auto l = volume::q_barycentric(
+            x,
+            volume::to_q(mesh.vertices[tv[0]]),
+            volume::to_q(mesh.vertices[tv[1]]),
+            volume::to_q(mesh.vertices[tv[2]]),
+            volume::to_q(mesh.vertices[tv[3]]));
+        if (!l) return false;
+        for (const Q& c : *l) {
+            if (c.get_sign() < 0) return false;
+        }
+        return true;
+    };
     std::vector<VolumePoint> pts(points.size());
     for (size_t i = 0; i < points.size(); ++i) {
         if (!valid(points[i])) continue;
         const auto& t = from.tets[points[i].tet];
+        const bool positive_tet = volume::orient(
+                                      from.vertices[t[0]],
+                                      from.vertices[t[1]],
+                                      from.vertices[t[2]],
+                                      from.vertices[t[3]]) > 0;
         // a low part alone is the point's one further term
         const std::vector<Eigen::Vector4d> tail = points[i].tail.empty() && !points[i].lo.isZero(0)
                                                       ? std::vector<Eigen::Vector4d>{points[i].lo}
@@ -464,23 +484,59 @@ std::vector<TetPoint> VolumeTracking::map_points(
             Eigen::Vector3d x = Eigen::Vector3d::Zero();
             for (int k = 0; k < 4; ++k) x += points[i].bary[k] * from.vertices[t[k]];
             pts[i].position = x;
+            if (positive_tet && x.allFinite() &&
+                !volume::inside(
+                    x,
+                    from.vertices[t[0]],
+                    from.vertices[t[1]],
+                    from.vertices[t[2]],
+                    from.vertices[t[3]])) {
+                Q sum(0.);
+                bool nonneg = true;
+                for (int k = 0; k < 4; ++k) {
+                    const Q bk(points[i].bary[k]);
+                    if (bk.get_sign() < 0) nonneg = false;
+                    sum = sum + bk;
+                }
+                if (nonneg && sum.get_sign() > 0) {
+                    volume::QPoint xq = {{Q(0.), Q(0.), Q(0.)}};
+                    for (int k = 0; k < 4; ++k) {
+                        const Q bk(points[i].bary[k]);
+                        for (int d = 0; d < 3; ++d) xq[d] = xq[d] + bk * Q(from.vertices[t[k]][d]);
+                    }
+                    for (int d = 0; d < 3; ++d) xq[d] = xq[d] / sum;
+                    pts[i].exact = std::make_shared<volume::QPoint>(std::move(xq));
+                }
+            }
         } else {
             // with further terms: the point exactly, stored with as many (VolumePoint::tail)
-            volume::QPoint x = {{Q(0.), Q(0.), Q(0.)}};
+            volume::QPoint xq = {{Q(0.), Q(0.), Q(0.)}};
             Q sum(0.);
+            bool nonneg = true;
             for (int k = 0; k < 4; ++k) {
-                Q b(points[i].bary[k]);
-                for (const auto& tl : tail) b = b + Q(tl[k]);
-                sum = sum + b;
-                for (int d = 0; d < 3; ++d) x[d] = x[d] + b * Q(from.vertices[t[k]][d]);
+                Q bk(points[i].bary[k]);
+                for (const auto& tl : tail) bk = bk + Q(tl[k]);
+                if (bk.get_sign() < 0) nonneg = false;
+                sum = sum + bk;
+                for (int d = 0; d < 3; ++d) xq[d] = xq[d] + bk * Q(from.vertices[t[k]][d]);
             }
-            for (int d = 0; d < 3; ++d) x[d] = x[d] / sum;
-            pts[i].position = volume::to_d(x);
-            for (int d = 0; d < 3; ++d) x[d] = x[d] - Q(pts[i].position[d]);
+            if (sum.get_sign() == 0) continue;
+            for (int d = 0; d < 3; ++d) xq[d] = xq[d] / sum;
+            volume::QPoint rem = xq;
+            pts[i].position = volume::to_d(rem);
+            for (int d = 0; d < 3; ++d) rem[d] = rem[d] - Q(pts[i].position[d]);
+            volume::QPoint carried = volume::to_q(pts[i].position);
             for (size_t l = 0; l < tail.size(); ++l) {
-                const Eigen::Vector3d term = volume::to_d(x);
+                const Eigen::Vector3d term = volume::to_d(rem);
                 pts[i].tail.push_back(term);
-                for (int d = 0; d < 3; ++d) x[d] = x[d] - Q(term[d]);
+                for (int d = 0; d < 3; ++d) {
+                    rem[d] = rem[d] - Q(term[d]);
+                    carried[d] = carried[d] + Q(term[d]);
+                }
+            }
+            if (positive_tet && nonneg && sum.get_sign() > 0 &&
+                !in_tet_q(from, points[i].tet, carried)) {
+                pts[i].exact = std::make_shared<volume::QPoint>(std::move(xq));
             }
         }
         // its region, by the labels of the groups the file lists its tet in; else the region
@@ -550,13 +606,15 @@ std::vector<TetPoint> VolumeTracking::map_points(
             continue;
         }
         out[i] = {uint64_t(t), b, Eigen::Vector4d::Zero(), {}};
-        if (there[i].tail.empty()) continue;
-        // A point with further terms: its coordinates exactly, in the tet of the located one's
-        // group that holds it exactly (the located one, but for a rounding in a thin tet), as
-        // many terms as it has.
-        volume::QPoint x = volume::to_q(there[i].position);
-        for (const auto& tl : there[i].tail) {
-            for (int d = 0; d < 3; ++d) x[d] = x[d] + Q(tl[d]);
+        if (there[i].tail.empty() && !there[i].exact) continue;
+        // A point with further terms or an exact position: its coordinates exactly, in the tet of
+        // the located one's group that holds it exactly (the located one, but for a rounding in a
+        // thin tet), as many terms as it has.
+        volume::QPoint x = there[i].exact ? *there[i].exact : volume::to_q(there[i].position);
+        if (!there[i].exact) {
+            for (const auto& tl : there[i].tail) {
+                for (int d = 0; d < 3; ++d) x[d] = x[d] + Q(tl[d]);
+            }
         }
         const auto coords = [&](const size_t tet) -> std::optional<std::array<Q, 4>> {
             const auto& tv = to.tets[tet];
@@ -587,6 +645,17 @@ std::vector<TetPoint> VolumeTracking::map_points(
                 const double m = 1e-12 * ((hi - lo).maxCoeff() + hi.cwiseAbs().maxCoeff());
                 if (((p.array() < lo.array() - m) || (p.array() > hi.array() + m)).any()) continue;
                 if ((l = coords(k))) tet = k;
+            }
+        }
+        if (!l && there[i].exact) {
+            const auto [te, le] = locate.locate_exact(
+                there[i].position,
+                x,
+                Eigen::Vector3d::Zero(),
+                g.value_or(to.groups[size_t(t)]));
+            if (te >= 0) {
+                tet = size_t(te);
+                l = le;
             }
         }
         if (!l) continue; // out of the mesh's tets exactly: the located coordinates stand
