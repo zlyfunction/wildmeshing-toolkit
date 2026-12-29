@@ -4196,6 +4196,8 @@ void add(VolumeMapStats& to, const VolumeMapStats& from)
     to.inverted_ops += from.inverted_ops;
     to.region_changed += from.region_changed;
     to.through_failed += from.through_failed;
+    to.tet_uncertified += from.tet_uncertified;
+    to.tet_wrong_region += from.tet_wrong_region;
     to.dd_steps += from.dd_steps;
     to.exact_steps += from.exact_steps;
     to.exact_locates += from.exact_locates;
@@ -4787,6 +4789,25 @@ void store(const ExactPoint& x, const size_t terms, VolumePoint& p)
 
 std::vector<VolumePoint> VolumeMap::map(std::vector<VolumePoint> pts, const bool forward) const
 {
+    return map_impl(std::move(pts), forward, 0, false, true);
+}
+
+std::vector<VolumePoint> VolumeMap::map_at_level(
+    std::vector<VolumePoint> pts,
+    const bool forward,
+    const size_t min_level,
+    const bool keep_exact) const
+{
+    return map_impl(std::move(pts), forward, min_level, keep_exact, false);
+}
+
+std::vector<VolumePoint> VolumeMap::map_impl(
+    std::vector<VolumePoint> pts,
+    const bool forward,
+    const size_t min_level_override,
+    const bool keep_exact,
+    const bool count_stats) const
+{
     // A point given with a low part (VolumePoint::lo) and no further terms is its double-double
     // sum: its one further term. Each point mapped gets the sum of its terms, rounded, as its
     // low part.
@@ -4822,8 +4843,9 @@ std::vector<VolumePoint> VolumeMap::map(std::vector<VolumePoint> pts, const bool
     // is another point, and the check below can miss that (the way back can shrink the
     // difference).
     const auto K = [](const size_t L) { return L == 0 ? size_t(0) : L + 1; };
-    const size_t min_level =
-        (m_options.certify && m_options.source_accuracy < 0x1p-51) ? size_t(1) : size_t(0);
+    const size_t min_level = std::max(
+        min_level_override,
+        (m_options.certify && m_options.source_accuracy < 0x1p-51) ? size_t(1) : size_t(0));
     constexpr size_t kMostTerms = 8;
     std::vector<size_t> level(pts.size(), 0);
     std::vector<size_t> max_level(pts.size(), kMostTerms);
@@ -4831,15 +4853,23 @@ std::vector<VolumePoint> VolumeMap::map(std::vector<VolumePoint> pts, const bool
     for (size_t n = 0; n < pts.size(); ++n) {
         const size_t given =
             pts[n].exact ? std::max<size_t>(1, pts[n].tail.size()) : pts[n].tail.size();
-        level[n] = m_options.certify ? std::max(min_level, given) : given;
-        max_level[n] = std::max(kMostTerms, given);
+        level[n] =
+            (m_options.certify || min_level_override > 0) ? std::max(min_level, given) : given;
+        max_level[n] = std::max(kMostTerms, level[n]);
         prec_lo[n] = K(level[n]);
     }
     if (!m_options.certify) {
         std::vector<std::optional<ExactPoint>> fin;
-        std::vector<VolumePoint> out = map_once(pts, forward, fin, true, nullptr);
+        std::vector<size_t> prec_req(pts.size(), 0);
+        for (size_t n = 0; n < pts.size(); ++n) prec_req[n] = K(level[n] + (keep_exact ? 1 : 0));
+        const std::vector<size_t>* use_terms =
+            (min_level_override > 0 || keep_exact) ? &prec_req : nullptr;
+        std::vector<VolumePoint> out = map_once(pts, forward, fin, count_stats, use_terms);
         for (size_t n = 0; n < out.size(); ++n) {
             if (fin[n]) store(*fin[n], level[n], out[n]);
+            if (keep_exact && out[n].position.allFinite()) {
+                out[n].exact = std::make_shared<ExactPoint>(fin[n] ? *fin[n] : exact_of(pts[n]));
+            }
         }
         return with_lo(out);
     }
@@ -4869,15 +4899,18 @@ std::vector<VolumePoint> VolumeMap::map(std::vector<VolumePoint> pts, const bool
     for (size_t n = 0; n < pts.size(); ++n) prec_hi[n] = K(level[n] + 1);
     std::vector<std::optional<ExactPoint>> fin_lo, fin_hi;
     std::vector<VolumePoint> out_lo = map_once(pts, forward, fin_lo, false, &prec_lo);
-    std::vector<VolumePoint> out_hi = map_once(pts, forward, fin_hi, true, &prec_hi);
+    std::vector<VolumePoint> out_hi = map_once(pts, forward, fin_hi, count_stats, &prec_hi);
     std::vector<VolumePoint> out = out_hi;
     std::vector<size_t> pending;
+    std::vector<char> tried_exact(pts.size(), keep_exact ? 1 : 0);
     for (size_t n = 0; n < out.size(); ++n) {
         if (fin_hi[n]) store(*fin_hi[n], level[n], out[n]);
+        if (keep_exact && out[n].position.allFinite()) {
+            out[n].exact = std::make_shared<ExactPoint>(fin_hi[n] ? *fin_hi[n] : exact_of(pts[n]));
+        }
         if (fin_lo[n] || fin_hi[n]) pending.push_back(n);
     }
     VolumeMapStats seen;
-    std::vector<char> tried_exact(pts.size(), 0);
     while (!pending.empty()) {
         std::vector<size_t> check_back;
         std::vector<size_t> missed;
@@ -4971,21 +5004,27 @@ std::vector<VolumePoint> VolumeMap::map(std::vector<VolumePoint> pts, const bool
                 fin_hi[n] = again_exact[m];
                 out[n] = out_hi[n];
                 if (fin_hi[n]) store(*fin_hi[n], level[n], out[n]);
+                if (keep_exact && out[n].position.allFinite()) {
+                    out[n].exact =
+                        std::make_shared<ExactPoint>(fin_hi[n] ? *fin_hi[n] : exact_of(pts[n]));
+                }
             }
         }
         next.insert(next.end(), next_exact.begin(), next_exact.end());
         pending = std::move(next);
     }
-    for (const auto& p : out) {
-        if (!p.tail.empty()) {
-            ++seen.tailed;
-            seen.most_terms = std::max(seen.most_terms, p.tail.size());
+    if (count_stats) {
+        for (const auto& p : out) {
+            if (!p.tail.empty()) {
+                ++seen.tailed;
+                seen.most_terms = std::max(seen.most_terms, p.tail.size());
+            }
         }
+        std::lock_guard<std::mutex> lock(m_shared->mutex);
+        m_shared->stats.tailed += seen.tailed;
+        m_shared->stats.uncertified += seen.uncertified;
+        m_shared->stats.most_terms = std::max(m_shared->stats.most_terms, seen.most_terms);
     }
-    std::lock_guard<std::mutex> lock(m_shared->mutex);
-    m_shared->stats.tailed += seen.tailed;
-    m_shared->stats.uncertified += seen.uncertified;
-    m_shared->stats.most_terms = std::max(m_shared->stats.most_terms, seen.most_terms);
     return with_lo(out);
 }
 
@@ -5055,7 +5094,14 @@ std::vector<char> VolumeMap::certify_images(
 
 void VolumeMap::record_tet_uncertified(const size_t count) const
 {
+    std::lock_guard<std::mutex> lock(m_shared->mutex);
     m_shared->stats.tet_uncertified += count;
+}
+
+void VolumeMap::record_tet_wrong_region(const size_t count) const
+{
+    std::lock_guard<std::mutex> lock(m_shared->mutex);
+    m_shared->stats.tet_wrong_region += count;
 }
 
 std::vector<VolumePoint> VolumeMap::map_once(

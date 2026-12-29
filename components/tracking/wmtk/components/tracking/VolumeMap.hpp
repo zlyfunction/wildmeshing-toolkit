@@ -204,6 +204,10 @@ struct VolumeMapStats
     /// Output TetPoints (VolumeTracking::map_points) that still did not certify after barycentric
     /// tail escalation (reaching the maximum terms or failing exact barycentric lookup).
     size_t tet_uncertified = 0;
+    /// Output TetPoints (VolumeTracking::map_points) that could not be located in any tet of their
+    /// expected region even after adaptive precision escalation (returned as kNoId rather than a
+    /// tet of another region).
+    size_t tet_wrong_region = 0;
     /// Steps of points carried past doubles (an operation's map applied to one point): taken
     /// in double-doubles, where their bounds decide every sign, and exactly (GMP rationals).
     size_t dd_steps = 0, exact_steps = 0;
@@ -361,8 +365,22 @@ private:
         const std::vector<VolumePoint>& src,
         const std::vector<VolumePoint>& img,
         bool forward) const;
+    /// Maps `points` with at least `min_level` tail terms (and retaining `exact` when `keep_exact`
+    /// is true), without incrementing tailed/uncertified stats.
+    std::vector<VolumePoint> map_at_level(
+        std::vector<VolumePoint> points,
+        bool forward,
+        size_t min_level,
+        bool keep_exact) const;
     void record_tet_uncertified(size_t count) const;
+    void record_tet_wrong_region(size_t count) const;
     std::vector<VolumePoint> map(std::vector<VolumePoint> points, bool forward) const;
+    std::vector<VolumePoint> map_impl(
+        std::vector<VolumePoint> points,
+        bool forward,
+        size_t min_level_override,
+        bool keep_exact,
+        bool count_stats) const;
     VolumeSurfaceMesh map_surfaces(
         const VolumeSurfaceMesh& s,
         bool forward,

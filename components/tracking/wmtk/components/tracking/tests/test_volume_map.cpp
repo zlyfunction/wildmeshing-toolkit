@@ -3341,3 +3341,194 @@ TEST_CASE("volume-map-rejects-real-patch-with-winding-two-267666", "[volume_map]
         CHECK((back[i].position - pts[i].position).norm() < 1e-12);
     }
 }
+
+TEST_CASE("volume-tracking-keeps-region-via-adaptive-precision", "[volume_map]")
+{
+    // Regression test from Thingi10K 90273: a point in region 0 ("mat0") maps into an ultra-thin,
+    // small mat0 tet adjacent to mat1 across a slanted interface. Double rounding shifts the
+    // Euclidean image across the interface into mat1 by more than TetLocator::locate()'s
+    // 1e-9 * tet_size slack, so locate(pos, mat0) falls back to own=false and returns a mat1 tet.
+    // VolumeTracking::map_points() must escalate image precision via VolumeMap until the exact
+    // image lands inside a mat0 tet (and store enough barycentric tail terms), and must never
+    // silently return a tet of another region (counting tet_wrong_region instead).
+    using namespace wmtk::history;
+    using Q = wmtk::Rational;
+
+    const Eigen::Vector3d v0(10.0, 10.0, 10.0);
+    const Eigen::Vector3d v1(10.0 + 1e-8, 10.0, 10.0 + 3e-9);
+    const Eigen::Vector3d v2(10.0, 10.0 + 1e-8, 10.0 + 7e-9);
+    // 1 ULP below v0: T0 stays strictly positive (orient > 0), thickness ~1.78e-15.
+    const Eigen::Vector3d v3_after(10.0, 10.0, std::nextafter(10.0, 0.0));
+    const Eigen::Vector3d v3_before(10.0, 10.0, std::nextafter(v3_after.z(), 0.0));
+    const Eigen::Vector3d v4(10.0, 10.0, 10.0 + 1e-8);
+
+    // Extra distant anchor tets (mat1 and mat0) so bbox diagonal ~17 -> 2^-50 * diag ~1.5e-14,
+    // larger than 0.5 ULP at 10.0 (~8.9e-16), allowing VolumeMap::to_output() to certify at L=0
+    // (plain double, tail.empty()) in Case 1 while its double position still crosses into mat1.
+    const Eigen::Vector3d a0(0.0, 0.0, 0.0);
+    const Eigen::Vector3d a1(1.0, 0.0, 0.0);
+    const Eigen::Vector3d a2(0.0, 1.0, 0.0);
+    const Eigen::Vector3d a3(0.0, 0.0, 1.0);
+    const Eigen::Vector3d b0(2.0, 0.0, 0.0);
+    const Eigen::Vector3d b1(3.0, 0.0, 0.0);
+    const Eigen::Vector3d b2(2.0, 1.0, 0.0);
+    const Eigen::Vector3d b3(2.0, 0.0, 1.0);
+
+    REQUIRE(volume::orient(v0, v2, v1, v3_before) > 0);
+    REQUIRE(volume::orient(v0, v2, v1, v3_after) > 0);
+    REQUIRE(volume::orient(v0, v1, v2, v4) > 0);
+    REQUIRE(volume::orient(a0, a1, a2, a3) > 0);
+    REQUIRE(volume::orient(b0, b1, b2, b3) > 0);
+
+    auto make_mesh = [&](const Eigen::Vector3d& v3_pos, const bool corrupt_t0_to_mat1) {
+        const std::vector<Eigen::Vector3d> V =
+            {v0, v1, v2, v3_pos, v4, a0, a1, a2, a3, b0, b1, b2, b3};
+        MeshData m;
+        m.V.resize(int64_t(V.size()), 3);
+        for (size_t i = 0; i < V.size(); ++i) m.V.row(int64_t(i)) = V[i].transpose();
+        CellData block;
+        block.connectivity.resize(4, 4);
+        block.connectivity.row(0) << 0, 2, 1, 3; // T0: mat0 sliver (unless corrupted)
+        block.connectivity.row(1) << 0, 1, 2, 4; // T1: mat1 neighbor
+        block.connectivity.row(2) << 5, 6, 7, 8; // T2: distant mat1 anchor
+        block.connectivity.row(3) << 9, 10, 11, 12; // T3: distant mat0 anchor
+        DataMatrix<uint8_t> tags(4, 2);
+        tags.setZero();
+        tags(0, corrupt_t0_to_mat1 ? 1 : 0) = 1;
+        tags(1, 1) = 1;
+        tags(2, 1) = 1;
+        tags(3, 0) = 1;
+        block.attributes["tags"] = {tags, {"mat0", "mat1"}};
+        m.cells[CellType::Tetrahedron] = std::move(block);
+        return m;
+    };
+
+    const MeshData m_in = make_mesh(v3_before, false);
+    const MeshData m_out = make_mesh(v3_after, false);
+
+    // 1-op smooth history moving v3 from v3_before to v3_after (and a second no-op scale box via
+    // anchor vertex move so VolumeMap's operations box has diagonal ~17).
+    SurfaceHistory sh;
+    sh.vertices = {v0, v1, v2, v3_before, v4, a0, a1, a2, a3};
+    sh.vertex_alive.assign(sh.vertices.size(), 1);
+    sh.faces = {
+        {{0, 1, 2}}, // interface
+        {{0, 2, 3}},
+        {{2, 1, 3}},
+        {{1, 0, 3}},
+        {{0, 1, 4}},
+        {{1, 2, 4}},
+        {{2, 0, 4}},
+        {{5, 6, 7}},
+        {{5, 6, 8}},
+        {{6, 7, 8}},
+        {{7, 5, 8}},
+    };
+    sh.face_alive.assign(sh.faces.size(), 1);
+    {
+        Edit e;
+        e.kind = EditKind::move_vertices;
+        e.moves.push_back({3, v3_after});
+        sh.edits.push_back(e);
+    }
+
+    VolumeHistory vh;
+    vh.regions = {{0}, {1}};
+    vh.tag_names[0] = "mat0";
+    vh.tag_names[1] = "mat1";
+    vh.surface = surface_key(sh);
+    {
+        VolumeEdit ve;
+        ve.op = VolumeOp::smooth;
+        ve.first_edit = 0;
+        ve.n_edits = 1;
+        ve.vertices = {0, 1, 2, 3, 4, 5, 6, 7, 8};
+        ve.positions = {v0, v1, v2, v3_before, v4, a0, a1, a2, a3};
+        ve.surface_before = {0, 1, 2, 3, 4, 5, 6, 7, 8};
+        ve.surface_after = {0, 1, 2, 3, 4, 5, 6, 7, 8};
+        ve.moved = {{3, v3_after}};
+        ve.tets = {{{0, 2, 1, 3}}, {{0, 1, 2, 4}}, {{5, 6, 7, 8}}};
+        ve.regions = {0, 1, 1};
+        ve.op_vertices = {3};
+        vh.edits.push_back(ve);
+    }
+
+    // Pick a point strictly inside T0 (mat0) whose exact image after moving v3 to v3_after
+    // rounds in double precision strictly into T1 (mat1), bypassing locate(pos, mat0).
+    auto out_tmd = std::make_shared<TetMeshData>(tet_mesh_data(m_out));
+    const uint32_t g_mat0 = out_tmd->groups[0];
+    const uint32_t g_mat1 = out_tmd->groups[1];
+    REQUIRE(g_mat0 != g_mat1);
+    TetLocator out_loc(out_tmd);
+
+    TetPoint tp_case1;
+    tp_case1.tet = 0;
+    bool found_seed = false;
+    VolumeTracking vt_probe(sh, vh, m_in, m_out);
+    for (int k = 1; k <= 50 && !found_seed; ++k) {
+        const double w3 = 0.005 * k;
+        const double w0 = (1.0 - w3) * 0.31;
+        const double w1 = (1.0 - w3) * 0.37;
+        const double w2 = 1.0 - w3 - w0 - w1;
+        Eigen::Vector4d b(w0, w1, w2, w3);
+        const Eigen::Vector3d p_in = b[0] * v0 + b[1] * v2 + b[2] * v1 + b[3] * v3_before;
+        if (!volume::inside(p_in, v0, v2, v1, v3_before)) continue;
+        VolumePoint vp;
+        vp.position = p_in;
+        vp.region = 0;
+        const auto mapped = vt_probe.map().to_output({vp});
+        if (!mapped[0].tail.empty() || mapped[0].exact) continue;
+        const auto [lt, lb] = out_loc.locate(mapped[0].position, g_mat0);
+        (void)lb;
+        if (lt >= 0 && out_tmd->groups[size_t(lt)] == g_mat1) {
+            tp_case1.bary = b;
+            found_seed = true;
+        }
+    }
+    REQUIRE(found_seed);
+
+    // Case 1: VolumeMap returns plain double (tail.empty()) that rounds into mat1.
+    // Adaptive precision escalation must recover T0 (mat0) with barycentric tail terms.
+    VolumeTracking vt(sh, vh, m_in, m_out);
+    const auto out1 = vt.to_output({tp_case1});
+    REQUIRE(out1.size() == 1);
+    REQUIRE(out1[0].tet == 0);
+    CHECK(vt.output_mesh().groups[out1[0].tet] == g_mat0);
+    CHECK(!out1[0].tail.empty());
+    CHECK(vt.map().stats().tet_wrong_region == 0);
+    CHECK(vt.map().stats().tet_uncertified == 0);
+    CHECK(vt.map().stats().uncertified == 0);
+    const auto back1 = vt.to_input(out1);
+    REQUIRE(back1.size() == 1);
+    REQUIRE(back1[0].tet == 0);
+    CHECK(vt.input_mesh().groups[back1[0].tet] == vt.input_mesh().groups[0]);
+    const Eigen::Vector3d p_in1 = tp_case1.bary[0] * v0 + tp_case1.bary[1] * v2 +
+                                  tp_case1.bary[2] * v1 + tp_case1.bary[3] * v3_before;
+    const Eigen::Vector3d p_back1 = back1[0].bary[0] * v0 + back1[0].bary[1] * v2 +
+                                    back1[0].bary[2] * v1 + back1[0].bary[3] * v3_before;
+    CHECK((p_back1 - p_in1).norm() < 1e-15);
+    CHECK(vt.map().stats().tet_wrong_region == 0);
+
+    // Case 2: already-tailed VolumePoint (tight source_accuracy forces tail.size() >= 1) whose
+    // rounded double position still lands in mat1. Must locate in mat0 directly via exact position.
+    VolumeMapOptions tight_opts;
+    tight_opts.source_accuracy = 0x1p-60;
+    VolumeTracking vt_tight(sh, vh, m_in, m_out, tight_opts);
+    const auto out2 = vt_tight.to_output({tp_case1});
+    REQUIRE(out2.size() == 1);
+    REQUIRE(out2[0].tet == 0);
+    CHECK(vt_tight.output_mesh().groups[out2[0].tet] == g_mat0);
+    CHECK(!out2[0].tail.empty());
+    CHECK(vt_tight.map().stats().tet_wrong_region == 0);
+
+    // Case 3: corrupted output mesh where no mat0 tet holds the exact image (T0 re-tagged mat1,
+    // while T3 remains mat0). Must NOT return a mat1 tet; must return kNoId and count
+    // tet_wrong_region == 1.
+    const MeshData m_out_wrong = make_mesh(v3_after, true);
+    VolumeTracking vt_wrong(sh, vh, m_in, m_out_wrong);
+    const auto out3 = vt_wrong.to_output({tp_case1});
+    REQUIRE(out3.size() == 1);
+    CHECK(out3[0].tet == kNoId);
+    CHECK(vt_wrong.map().stats().tet_wrong_region == 1);
+    CHECK(stats_report(vt_wrong.map().stats())["tet_wrong_region"] == 1);
+}

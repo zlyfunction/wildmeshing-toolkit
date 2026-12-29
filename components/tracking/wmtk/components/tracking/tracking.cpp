@@ -331,6 +331,7 @@ nlohmann::json stats_report(const VolumeMapStats& s)
         {"most_terms", s.most_terms},
         {"uncertified", s.uncertified},
         {"tet_uncertified", s.tet_uncertified},
+        {"tet_wrong_region", s.tet_wrong_region},
         {"decompositions", s.decompositions},
         {"surface_not_kept", s.surface_not_kept},
         {"inverted_ops", s.inverted_ops},
@@ -570,15 +571,30 @@ std::vector<TetPoint> VolumeTracking::map_points(
         if (!valid(points[i])) continue;
         pts[i] = tp_to_vp(from, points[i]);
     }
-    const auto there = forward ? m_map->to_output(pts) : m_map->to_input(pts);
+    std::vector<VolumePoint> there = forward ? m_map->to_output(pts) : m_map->to_input(pts);
     // The region of each set of groups the other mesh lists tets in.
     std::vector<uint32_t> region_of_set;
     for (const auto& g : to.group_sets) {
         region_of_set.push_back(m_map->region_of_groups(g).value_or(VolumePoint::kAnyRegion));
     }
+    const auto exact_and_pad = [](const VolumePoint& vp) {
+        volume::QPoint x = vp.exact ? *vp.exact : volume::to_q(vp.position);
+        Eigen::Vector3d pad = Eigen::Vector3d::Zero();
+        if (!vp.exact) {
+            for (const auto& tl : vp.tail) {
+                for (int d = 0; d < 3; ++d) {
+                    x[d] = x[d] + Q(tl[d]);
+                    pad[d] += std::abs(tl[d]);
+                }
+            }
+        }
+        return std::make_pair(std::move(x), pad);
+    };
+    constexpr size_t kMostTetTerms = 8;
     std::vector<TetPoint> out(points.size());
     std::vector<std::optional<uint32_t>> pref_groups(points.size());
     std::vector<std::optional<std::array<Q, 4>>> exact_bary(points.size());
+    std::vector<size_t> need_region;
     for (size_t i = 0; i < points.size(); ++i) {
         if (!valid(points[i])) continue;
         // a tet of the region the point ended in, else of a set of groups with its tet's names,
@@ -598,29 +614,34 @@ std::vector<TetPoint> VolumeTracking::map_points(
             g ? locate.locate(there[i].position, *g) : locate.locate(there[i].position);
         if (t < 0) {
             const uint32_t pref_group = g.value_or(uint32_t(-1));
+            const bool own_only = g.has_value();
             if (there[i].exact || !there[i].tail.empty()) {
-                volume::QPoint x =
-                    there[i].exact ? *there[i].exact : volume::to_q(there[i].position);
-                Eigen::Vector3d pad = Eigen::Vector3d::Zero();
-                if (!there[i].exact) {
-                    for (const auto& tl : there[i].tail) {
-                        for (int d = 0; d < 3; ++d) {
-                            x[d] = x[d] + Q(tl[d]);
-                            pad[d] += std::abs(tl[d]);
-                        }
-                    }
+                const auto [x, pad] = exact_and_pad(there[i]);
+                const auto [te, l] =
+                    locate.locate_exact(there[i].position, x, pad, pref_group, own_only);
+                if (te >= 0) {
+                    exact_bary[i] = l;
+                    store_tet_bary(out[i], size_t(te), l, there[i].tail.size());
+                    continue;
                 }
-                const auto [te, l] = locate.locate_exact(there[i].position, x, pad, pref_group);
-                if (te < 0) continue;
-                exact_bary[i] = l;
-                store_tet_bary(out[i], size_t(te), l, there[i].tail.size());
             } else {
                 std::array<Q, 4> lu;
-                const auto [tu, bu] = locate.locate_within_ulp(there[i].position, pref_group, &lu);
-                if (tu < 0) continue;
-                out[i] = {uint64_t(tu), bu, Eigen::Vector4d::Zero(), {}};
-                exact_bary[i] = lu;
+                const auto [tu, bu] =
+                    locate.locate_within_ulp(there[i].position, pref_group, &lu, own_only);
+                if (tu >= 0) {
+                    out[i] = {uint64_t(tu), bu, Eigen::Vector4d::Zero(), {}};
+                    exact_bary[i] = lu;
+                    continue;
+                }
             }
+            if (g && there[i].position.allFinite()) need_region.push_back(i);
+            continue;
+        }
+        if (g && to.groups[size_t(t)] != *g) {
+            // locate() fell back to another region (own = false) because double rounding crossed
+            // an interface on a thin tet. Never silently return another region; defer to adaptive
+            // precision escalation below.
+            if (there[i].position.allFinite()) need_region.push_back(i);
             continue;
         }
         out[i] = {uint64_t(t), b, Eigen::Vector4d::Zero(), {}};
@@ -628,12 +649,8 @@ std::vector<TetPoint> VolumeTracking::map_points(
         // A point with further terms or an exact position: its coordinates exactly, in the tet of
         // the located one's group that holds it exactly (the located one, but for a rounding in a
         // thin tet), as many terms as it has.
-        volume::QPoint x = there[i].exact ? *there[i].exact : volume::to_q(there[i].position);
-        if (!there[i].exact) {
-            for (const auto& tl : there[i].tail) {
-                for (int d = 0; d < 3; ++d) x[d] = x[d] + Q(tl[d]);
-            }
-        }
+        const auto [x, pad_unused] = exact_and_pad(there[i]);
+        (void)pad_unused;
         const auto coords = [&](const size_t tet) -> std::optional<std::array<Q, 4>> {
             const auto& tv = to.tets[tet];
             const auto l = volume::q_barycentric(
@@ -670,7 +687,8 @@ std::vector<TetPoint> VolumeTracking::map_points(
                 there[i].position,
                 x,
                 Eigen::Vector3d::Zero(),
-                g.value_or(to.groups[size_t(t)]));
+                g.value_or(to.groups[size_t(t)]),
+                g.has_value());
             if (te >= 0) {
                 tet = size_t(te);
                 l = le;
@@ -681,6 +699,61 @@ std::vector<TetPoint> VolumeTracking::map_points(
         store_tet_bary(out[i], tet, *l, there[i].tail.size());
     }
 
+    // Adaptive precision escalation for points whose rounded image missed their known region
+    // (e.g. a double position rounded across an interface of a very thin tet). First check exact
+    // containment of the existing image in *g, then request a certified higher-precision image
+    // from VolumeMap (with exact rational output retained so points lying exactly on a slanted
+    // interface stay inside their region) until a tet of *g holds it exactly. Never silently
+    // return a tet of another region.
+    if (!need_region.empty()) {
+        std::vector<size_t> remaining;
+        remaining.reserve(need_region.size());
+        for (const size_t i : need_region) {
+            const uint32_t g = *pref_groups[i];
+            const auto [x, pad] = exact_and_pad(there[i]);
+            const auto [te, le] = locate.locate_exact(there[i].position, x, pad, g, true);
+            if (te >= 0) {
+                exact_bary[i] = le;
+                store_tet_bary(out[i], size_t(te), le, there[i].tail.size());
+            } else {
+                remaining.push_back(i);
+            }
+        }
+        if (!remaining.empty()) {
+            std::vector<VolumePoint> src_sub;
+            src_sub.reserve(remaining.size());
+            for (const size_t i : remaining) src_sub.push_back(pts[i]);
+            std::vector<VolumePoint> imgs =
+                m_map->map_at_level(std::move(src_sub), forward, 1, true);
+            std::vector<size_t> unresolved;
+            for (size_t m = 0; m < remaining.size(); ++m) {
+                const size_t i = remaining[m];
+                const uint32_t g = *pref_groups[i];
+                int64_t te = -1;
+                std::array<Q, 4> le = {{Q(0.), Q(0.), Q(0.), Q(0.)}};
+                if (imgs[m].position.allFinite()) {
+                    const auto [x, pad] = exact_and_pad(imgs[m]);
+                    std::tie(te, le) = locate.locate_exact(imgs[m].position, x, pad, g, true);
+                }
+                if (te >= 0) {
+                    there[i] = std::move(imgs[m]);
+                    exact_bary[i] = le;
+                    store_tet_bary(out[i], size_t(te), le, there[i].tail.size());
+                } else {
+                    unresolved.push_back(i);
+                }
+            }
+            if (!unresolved.empty()) {
+                for (const size_t i : unresolved) out[i] = TetPoint{};
+                m_map->record_tet_wrong_region(unresolved.size());
+                logger().warn(
+                    "volume tracking: {} output TetPoint(s) could not be located in their expected "
+                    "region even after adaptive precision escalation",
+                    unresolved.size());
+            }
+        }
+    }
+
     // Certify that each output TetPoint, when read back via tp_to_vp() on the input side of a
     // subsequent map_points() call, still maps back to pts[i] within VolumeMap's source_accuracy.
     // Storing a double VolumePoint as 4 double barycentric weights can shift its reconstructed
@@ -688,7 +761,6 @@ std::vector<TetPoint> VolumeTracking::map_points(
     // return map silently. Whenever the read-back VolumePoint fails VolumeMap::certify_images(),
     // add exact barycentric tail terms (across all three locate branches) until it passes.
     if (m_map->certify_enabled()) {
-        constexpr size_t kMostTetTerms = 8;
         const auto same_vp = [](const VolumePoint& a, const VolumePoint& b) {
             if (a.position != b.position || a.region != b.region || a.tail != b.tail) return false;
             if (bool(a.exact) != bool(b.exact)) return false;
@@ -730,7 +802,8 @@ std::vector<TetPoint> VolumeTracking::map_points(
                 return true;
             }
             const uint32_t pref = pref_groups[i].value_or(to.groups[size_t(out[i].tet)]);
-            const auto [te, le] = locate.locate_exact(there[i].position, x, pad, pref);
+            const bool own_only = pref_groups[i].has_value();
+            const auto [te, le] = locate.locate_exact(there[i].position, x, pad, pref, own_only);
             if (te >= 0) {
                 out[i].tet = uint64_t(te);
                 exact_bary[i] = le;
@@ -738,12 +811,31 @@ std::vector<TetPoint> VolumeTracking::map_points(
             }
             if (!there[i].exact && there[i].tail.empty()) {
                 std::array<Q, 4> lu;
-                const auto [tu, bu] = locate.locate_within_ulp(there[i].position, pref, &lu);
+                const auto [tu, bu] =
+                    locate.locate_within_ulp(there[i].position, pref, &lu, own_only);
                 (void)bu;
                 if (tu >= 0) {
                     out[i].tet = uint64_t(tu);
                     exact_bary[i] = lu;
                     return true;
+                }
+            }
+            // If locate() hit a neighbouring tet of the same region via its 1e-9 * size slack
+            // while the true exact image lies on a slanted interface of another tet in `pref`
+            // (so rounded coordinates crossed slightly into a neighbouring region), ask VolumeMap
+            // for the exact rational image before falling back to clamping onto the slack tet.
+            if (pref_groups[i] && !there[i].exact) {
+                std::vector<VolumePoint> imgs = m_map->map_at_level({pts[i]}, forward, 1, true);
+                if (!imgs.empty() && imgs[0].position.allFinite()) {
+                    const auto [xh, padh] = exact_and_pad(imgs[0]);
+                    const auto [th, lh] =
+                        locate.locate_exact(imgs[0].position, xh, padh, *pref_groups[i], true);
+                    if (th >= 0) {
+                        there[i] = std::move(imgs[0]);
+                        out[i].tet = uint64_t(th);
+                        exact_bary[i] = lh;
+                        return true;
+                    }
                 }
             }
             // Still slightly outside all tets (e.g. locate() hit via its 1e-9*size slack):

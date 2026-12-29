@@ -254,7 +254,8 @@ std::pair<int64_t, std::array<wmtk::Rational, 4>> TetLocator::locate_exact(
     const Eigen::Vector3d& hint,
     const std::array<wmtk::Rational, 3>& x,
     const Eigen::Vector3d& search_pad,
-    const uint32_t group) const
+    const uint32_t group,
+    const bool own_only) const
 {
     using Q = wmtk::Rational;
     const std::array<Q, 4> none = {{Q(0.), Q(0.), Q(0.), Q(0.)}};
@@ -273,6 +274,7 @@ std::pair<int64_t, std::array<wmtk::Rational, 4>> TetLocator::locate_exact(
     const auto& V = m_mesh->vertices;
     for (const bool own : {true, false}) {
         if (own && group == uint32_t(-1)) continue;
+        if (!own && own_only && group != uint32_t(-1)) break;
         for (const uint32_t t : candidates) {
             if (own && m_mesh->groups[t] != group) continue;
             const auto& T = m_mesh->tets[t];
@@ -305,7 +307,8 @@ std::pair<int64_t, std::array<wmtk::Rational, 4>> TetLocator::locate_exact(
 std::pair<int64_t, Eigen::Vector4d> TetLocator::locate_within_ulp(
     const Eigen::Vector3d& p,
     const uint32_t group,
-    std::array<wmtk::Rational, 4>* const exact_bary) const
+    std::array<wmtk::Rational, 4>* const exact_bary,
+    const bool own_only) const
 {
     using Q = wmtk::Rational;
     if (!p.allFinite() || m_cells.empty()) return {-1, Eigen::Vector4d::Zero()};
@@ -353,6 +356,7 @@ std::pair<int64_t, Eigen::Vector4d> TetLocator::locate_within_ulp(
 
     for (const bool own : {true, false}) {
         if (own && group == uint32_t(-1)) continue;
+        if (!own && own_only && group != uint32_t(-1)) break;
         int64_t best_t = -1;
         Eigen::Vector4d best_b = Eigen::Vector4d::Zero();
         std::array<Q, 4> best_exact = {{Q(0.), Q(0.), Q(0.), Q(0.)}};

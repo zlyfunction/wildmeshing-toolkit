@@ -76,14 +76,15 @@ void log_stats(const VolumeMap& map)
             "real-geometry patches rejected by boundary_winding != 1: {}",
             s.real_rejected_winding);
     }
-    if (s.tailed + s.uncertified + s.tet_uncertified > 0) {
+    if (s.tailed + s.uncertified + s.tet_uncertified + s.tet_wrong_region > 0) {
         logger().info(
             "points stored with further terms to map back to where they came from: {} (at most "
-            "{} terms); not certified with the most terms: {} (tet points: {})",
+            "{} terms); not certified with the most terms: {} (tet points: {}, wrong region: {})",
             s.tailed,
             s.most_terms,
             s.uncertified,
-            s.tet_uncertified);
+            s.tet_uncertified,
+            s.tet_wrong_region);
     }
     if (s.atlas_pairs + s.atlas_refused > 0) {
         logger().info(
