@@ -324,6 +324,7 @@ nlohmann::json stats_report(const VolumeMapStats& s)
         {"failures", s.failures},
         {"real_pairs", s.real_pairs},
         {"fallback_pairs", s.fallback_pairs},
+        {"real_rejected_winding", s.real_rejected_winding},
         {"exact_pairs", s.exact_pairs},
         {"two_centres", s.two_centres},
         {"tailed", s.tailed},

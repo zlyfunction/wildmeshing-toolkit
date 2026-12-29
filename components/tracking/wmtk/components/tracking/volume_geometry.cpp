@@ -2311,8 +2311,10 @@ std::optional<Positions> uncollapse(const Tets& Tb, const StarPatch& Sa, const V
         auto Sb = StarPatch::make(Tb, Qb);
         if (!Sb) continue;
         // Prefer an embedding where Sa's own centre sees every boundary face of Tb exactly.
-        if (Sb->set_centre(c)) return Qb;
-        if (!fallback_any_centre && place_centre(*Sb)) fallback_any_centre = std::move(Qb);
+        if (Sb->set_centre(c) && boundary_winding(*Sb) == 1) return Qb;
+        if (!fallback_any_centre && place_centre(*Sb) && boundary_winding(*Sb) == 1) {
+            fallback_any_centre = std::move(Qb);
+        }
     }
     return fallback_any_centre;
 }

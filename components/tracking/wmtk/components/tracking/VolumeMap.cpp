@@ -2562,19 +2562,32 @@ private:
     }
 
     // ------------------------------------------------------------------ embeddings
+    /// Checks whether T at real positions P forms a valid winding-1 star patch. Counts
+    /// real_rejected_winding once per distinct (T, P) in this operation when StarPatch::make()
+    /// and place_centre() succeed but boundary_winding() != 1.
+    std::optional<StarPatch> try_real_patch(const Tets& T, const Positions& P)
+    {
+        // the real geometry, exactly where the history holds exact positions, however thin
+        // its kernel: the radial map then evaluates it exactly where doubles cannot
+        auto S = StarPatch::make(T, P, twin(P));
+        if (!S || !place_centre(*S)) return std::nullopt;
+        if (boundary_winding(*S) != 1) {
+            if (m_rejected_winding.insert(std::make_pair(keys(T), &P)).second) {
+                ++m_stats.real_rejected_winding;
+            }
+            return std::nullopt;
+        }
+        return S;
+    }
     /// A star-shaped embedding of T: its real geometry P if that is one, else a fallback.
     std::shared_ptr<StarPatch>
     embed(const Tets& T, const Positions& P, bool force, bool& real, uint8_t& fb_kind)
     {
         if (!force) {
-            // the real geometry, exactly where the history holds exact positions, however thin
-            // its kernel: the radial map then evaluates it exactly where doubles cannot
-            if (auto S = StarPatch::make(T, P, twin(P))) {
-                if (place_centre(*S)) {
-                    real = true;
-                    fb_kind = 0;
-                    return std::make_shared<StarPatch>(std::move(*S));
-                }
+            if (auto S = try_real_patch(T, P)) {
+                real = true;
+                fb_kind = 0;
+                return std::make_shared<StarPatch>(std::move(*S));
             }
         }
         real = false;
@@ -2619,9 +2632,8 @@ private:
             fb_a_out = kind_a;
             return true;
         };
-        if (auto S = StarPatch::make(Ta, Pa, twin(Pa))) {
-            if (place_centre(*S) && !S->off_doubles() && S->centre_is_double() &&
-                boundary_winding(*S) == 1) {
+        if (auto S = try_real_patch(Ta, Pa)) {
+            if (!S->off_doubles() && S->centre_is_double()) {
                 if (try_sa(std::make_shared<StarPatch>(std::move(*S)), 0)) return true;
             }
         }
@@ -2639,13 +2651,9 @@ private:
         if (boundary_winding(*S) != 1) return nullptr;
         return std::make_shared<StarPatch>(std::move(*S));
     }
-    bool real_ok(const Tets& Tb, const Tets& Ta, const Positions& Pb, const Positions& Pa) const
+    bool real_ok(const Tets& Tb, const Tets& Ta, const Positions& Pb, const Positions& Pa)
     {
-        for (const auto& [T, P] : {std::make_pair(&Tb, &Pb), std::make_pair(&Ta, &Pa)}) {
-            auto S = StarPatch::make(*T, *P, twin(*P));
-            if (!S || !place_centre(*S)) return false;
-        }
-        return true;
+        return try_real_patch(Tb, Pb).has_value() && try_real_patch(Ta, Pa).has_value();
     }
     /// The exact twin of positions the builder made (the history's, a decomposition's states):
     /// the same layout, exactly; nothing for positions that are their own (all doubles). A twin
@@ -4157,6 +4165,7 @@ private:
     std::vector<history::ExactPoint> m_Xb, m_Xa;
     int m_sign = 1;
     std::unique_ptr<VolumeMap::OpMap> m_op;
+    std::set<std::pair<std::set<Tet>, const Positions*>> m_rejected_winding;
 };
 
 /// Adds the counts of `from` to `to`.
@@ -4167,6 +4176,7 @@ void add(VolumeMapStats& to, const VolumeMapStats& from)
     for (const auto& [why, n] : from.failures) to.failures[why] += n;
     to.real_pairs += from.real_pairs;
     to.fallback_pairs += from.fallback_pairs;
+    to.real_rejected_winding += from.real_rejected_winding;
     to.fallback_spherical += from.fallback_spherical;
     to.fallback_bowl += from.fallback_bowl;
     to.fallback_convex += from.fallback_convex;

@@ -71,6 +71,11 @@ void log_stats(const VolumeMap& map)
             s.fallback_pair_convex,
             s.fallback_pair_uncollapse);
     }
+    if (s.real_rejected_winding > 0) {
+        logger().info(
+            "real-geometry patches rejected by boundary_winding != 1: {}",
+            s.real_rejected_winding);
+    }
     if (s.tailed + s.uncertified + s.tet_uncertified > 0) {
         logger().info(
             "points stored with further terms to map back to where they came from: {} (at most "

@@ -3169,3 +3169,175 @@ TEST_CASE("volume-tracking-counts-uncertified-tetpoint-at-tail-limit", "[volume_
     CHECK(vt.map().stats().uncertified == 0);
     CHECK(vt.map().stats().tet_uncertified == 1);
 }
+
+TEST_CASE("volume-map-rejects-real-patch-with-winding-two-267666", "[volume_map]")
+{
+    // Regression test from Thingi10K #267666 (refine, op 17051, collapse v1 -> v7):
+    // The 15-tet -> 11-tet collapse has 3 chords, so VolumeMap decomposes it via
+    // decompose_collapse() + virtual_states() / lp_place(). In the resulting virtual state p2,
+    // virtual vertex v14 sits ~4.78e-15 from v7 and all 7 tets of the refined-a post-collapse
+    // patch have strictly positive volume and pass StarPatch::make() + place_centre(), yet the
+    // patch self-overlaps with boundary_winding() == 2. Without checking boundary_winding() == 1
+    // in try_real_patch(), embed() accepts this patch and to_input() fails with
+    // "radial: an image out of its patch" (through_failed > 0, uncertified > 0).
+    using namespace volume;
+    using history::Edit;
+    using history::EditKind;
+    using history::SurfaceHistory;
+    using history::VolumeEdit;
+    using history::VolumeHistory;
+    using history::VolumeOp;
+
+    // Part 1: exact 7-tet refined-a post-collapse patch from #267666 op 17051.
+    {
+        Positions P7(16, Eigen::Vector3d::Zero());
+        P7[0] = {-0x1.b33597541d5cp+2, -0x1.378805a417314p+2, 0x1.d4baed4a96c6ep+1};
+        P7[6] = {-0x1.58ad667d8016bp+2, -0x1.5bac713e91554p+2, 0x1.403ebf229f8e9p+1};
+        P7[7] = {-0x1.2f7f54dbc60eep+2, -0x1.1b0a841d710d7p+2, 0x1.3fc622258983ep+1};
+        P7[8] = {-0x1.7d7d372c40472p+1, -0x1.03d93a4b731d2p+2, 0x1.4647ad6fc5381p+1};
+        P7[10] = {-0x1.ebef2ef3362c1p+1, -0x1.7f51dba17badap+1, 0x1.5b2329414984p+1};
+        P7[11] = {-0x1.073ff4ee1506fp+2, -0x1.4034e6cf440bep+2, 0x1.7ddb199b9486ap+1};
+        P7[12] = {-0x1.429a5323929e8p+2, -0x1.76acb1379788dp+2, 0x1.d0feb09e20abep+1};
+        P7[13] = {-0x1.41e69fabab41bp+2, -0x1.34f84f33a789bp+2, 0x1.11b36f6a9becap+1};
+        P7[14] = {-0x1.2f7f54dbc60f3p+2, -0x1.1b0a841d710d7p+2, 0x1.3fc622258983ap+1};
+        P7[15] = {-0x1.1b5fa4e4ed8aep+2, -0x1.2d9fb5765a8cap+2, 0x1.5ed09de08f054p+1};
+        const Tets T7 = {
+            {{0, 12, 6, 7}},
+            {{0, 7, 6, 13}},
+            {{7, 6, 13, 11}},
+            {{7, 8, 11, 14}},
+            {{7, 8, 14, 10}},
+            {{7, 13, 15, 11}},
+            {{7, 14, 11, 15}},
+        };
+        for (const auto& t : T7) {
+            REQUIRE(orient(P7[t[0]], P7[t[1]], P7[t[2]], P7[t[3]]) > 0);
+        }
+        auto S = StarPatch::make(T7, P7);
+        REQUIRE(S);
+        REQUIRE(place_centre(*S));
+        CHECK(boundary_winding(*S) == 2);
+    }
+
+    // Part 2: full 1-operation VolumeMap on #267666 op 17051 (13 vertices, 15 tets, collapse 1->7).
+    const std::vector<Eigen::Vector3d> P = {
+        {-0x1.b33597541d5cp+2, -0x1.378805a417314p+2, 0x1.d4baed4a96c6ep+1},
+        {-0x1.26becd1a052a7p+2, -0x1.2554d2780f7f4p+2, 0x1.ffba029a78834p+1},
+        {-0x1.6b96f7fb1cf31p+2, -0x1.2a02c62e085d1p+2, 0x1.39ef31fb65c04p+0},
+        {-0x1.ce47b12ce7793p+1, -0x1.a120f9a4f0c8bp+1, 0x1.3e1f91f8d3eccp-2},
+        {-0x1.a30384b02df57p+2, -0x1.38a52afd9dedbp+2, 0x1.2c0be190678acp+1},
+        {-0x1.c1c9b0961491ap+2, -0x1.0906ce73355c2p+2, 0x1.4p+1},
+        {-0x1.58ad667d8016bp+2, -0x1.5bac713e91554p+2, 0x1.403ebf229f8e9p+1},
+        {-0x1.2f7f54dbc60eep+2, -0x1.1b0a841d710d7p+2, 0x1.3fc622258983ep+1},
+        {-0x1.7d7d372c40472p+1, -0x1.03d93a4b731d2p+2, 0x1.4647ad6fc5381p+1},
+        {-0x1.de41cb53c80acp+1, -0x1.36c65fa850825p+2, 0x1.bf5cbf3c57f13p+0},
+        {-0x1.ebef2ef3362c1p+1, -0x1.7f51dba17badap+1, 0x1.5b2329414984p+1},
+        {-0x1.073ff4ee1506fp+2, -0x1.4034e6cf440bep+2, 0x1.7ddb199b9486ap+1},
+        {-0x1.429a5323929e8p+2, -0x1.76acb1379788dp+2, 0x1.d0feb09e20abep+1},
+    };
+    const Tets Tb = {
+        {{2, 4, 7, 5}},
+        {{2, 4, 6, 7}},
+        {{0, 4, 5, 7}},
+        {{0, 1, 6, 7}},
+        {{0, 4, 7, 6}},
+        {{1, 6, 7, 11}},
+        {{1, 8, 11, 7}},
+        {{1, 8, 7, 10}},
+        {{7, 3, 10, 8}},
+        {{7, 3, 8, 9}},
+        {{11, 6, 7, 9}},
+        {{11, 8, 9, 7}},
+        {{2, 6, 9, 7}},
+        {{2, 3, 7, 9}},
+        {{0, 12, 6, 1}},
+    };
+
+    SurfaceHistory sh;
+    sh.vertices = P;
+    sh.vertex_alive.assign(P.size(), 1);
+    sh.faces = {
+        {{0, 12, 1}},
+        {{0, 1, 7}},
+        {{0, 5, 7}},
+        {{2, 6, 4}},
+        {{1, 8, 10}},
+        {{1, 8, 11}},
+        {{1, 10, 7}},
+        {{1, 6, 11}},
+        {{2, 3, 7}},
+        {{2, 5, 7}},
+        {{11, 8, 9}},
+        {{11, 6, 9}},
+        {{2, 6, 9}},
+        {{12, 1, 6}},
+        {{7, 3, 10}},
+    };
+    sh.face_alive.assign(sh.faces.size(), 1);
+    Edit se;
+    se.kind = EditKind::collapse_edge;
+    se.v = {1, 7};
+    sh.edits.push_back(se);
+
+    VolumeHistory vh;
+    vh.regions = {{0}};
+    vh.tag_names[0] = "mat0";
+    vh.surface = surface_key(sh);
+    VolumeEdit ve;
+    ve.op = VolumeOp::collapse;
+    ve.first_edit = 0;
+    ve.n_edits = 1;
+    for (uint64_t v = 0; v < P.size(); ++v) {
+        ve.vertices.push_back(v);
+        ve.surface_before.push_back(v);
+        ve.surface_after.push_back(v == 1 ? history::kNoVertex : v);
+    }
+    ve.positions = P;
+    ve.tets = Tb;
+    ve.regions.assign(Tb.size(), 0);
+    for (uint32_t ti = 0; ti < Tb.size(); ++ti) {
+        Tet t = Tb[ti];
+        if (!contains(t, 1)) continue;
+        ve.removed.push_back(ti);
+        if (contains(t, 7)) continue;
+        std::replace(t.begin(), t.end(), Vid(1), Vid(7));
+        ve.added.push_back(t);
+        ve.added_regions.push_back(0);
+    }
+    ve.op_vertices = {1, 7};
+    vh.edits.push_back(ve);
+
+    VolumeMap vm(sh, vh);
+    vm.build_all();
+    REQUIRE(vm.stats().built == 1);
+    REQUIRE(vm.stats().failed == 0);
+    CHECK(vm.stats().real_rejected_winding == 1);
+    CHECK(stats_report(vm.stats())["real_rejected_winding"] == 1);
+
+    // Sample interior points across all 15 pre-collapse tets (including near v7 and v1) and
+    // verify forward + backward round-trips succeed with 0 through_failed and 0 uncertified.
+    std::vector<VolumePoint> pts;
+    const std::array<Eigen::Vector4d, 5> barys = {
+        Eigen::Vector4d(0.25, 0.25, 0.25, 0.25),
+        Eigen::Vector4d(0.70, 0.10, 0.10, 0.10),
+        Eigen::Vector4d(0.10, 0.70, 0.10, 0.10),
+        Eigen::Vector4d(0.10, 0.10, 0.70, 0.10),
+        Eigen::Vector4d(0.10, 0.10, 0.10, 0.70),
+    };
+    for (const auto& t : Tb) {
+        for (const auto& b : barys) {
+            VolumePoint vp;
+            vp.position = b[0] * P[t[0]] + b[1] * P[t[1]] + b[2] * P[t[2]] + b[3] * P[t[3]];
+            vp.region = 0;
+            pts.push_back(vp);
+        }
+    }
+    const auto out = vm.to_output(pts);
+    const auto back = vm.to_input(out);
+    REQUIRE(back.size() == pts.size());
+    CHECK(vm.stats().through_failed == 0);
+    CHECK(vm.stats().uncertified == 0);
+    for (size_t i = 0; i < pts.size(); ++i) {
+        CHECK((back[i].position - pts[i].position).norm() < 1e-12);
+    }
+}

@@ -158,6 +158,9 @@ struct VolumeMapStats
     std::map<std::string, size_t> failures;
     /// Patch pairs mapped on their real geometry, and on a fallback embedding.
     size_t real_pairs = 0, fallback_pairs = 0;
+    /// Real-geometry patches that passed StarPatch::make() and place_centre() but were rejected
+    /// because boundary_winding() != 1.
+    size_t real_rejected_winding = 0;
     /// Breakdown of fallback embeddings used (per patch-side and per pair):
     /// 1=spherical, 2=bowl, 3=convex, 4=uncollapse.
     size_t fallback_spherical = 0, fallback_bowl = 0, fallback_convex = 0, fallback_uncollapse = 0;
