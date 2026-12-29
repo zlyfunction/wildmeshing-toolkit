@@ -1150,6 +1150,33 @@ void TetOptimizerMesh::record_volume_history()
             }
             return history::ExactPoint{{p[0], p[1], p[2]}};
         });
+    set_volume_history_low([this](size_t v) { return position_low(v); });
+}
+
+bool TetOptimizerMesh::split_prepare_exact_midpoint_for_history(
+    const size_t v1_id,
+    const size_t v2_id,
+    const size_t v_new)
+{
+    const auto& cache = split_cache.local();
+    if (!cache.is_edge_on_surface || !cache.split_was_midpoint) return false;
+    auto& va = m_vertex_attribute[v_new];
+    if (!va.m_is_rounded) return false;
+    const Vector3r exact_mid =
+        (m_vertex_attribute[v1_id].pos() + m_vertex_attribute[v2_id].pos()) / 2;
+    if (to_rational(va.m_posf) == exact_mid) return false;
+    // Keep m_posf == hi while temporarily storing exact_mid so SurfaceHistory records split_edge
+    // at hi + lo and VolumeHistory captures the pre-rounding star before moving to hi.
+    va.set_pos(exact_mid);
+    va.m_is_rounded = false;
+    return true;
+}
+
+void TetOptimizerMesh::split_restore_rounded_after_history(const size_t v_new)
+{
+    auto& va = m_vertex_attribute[v_new];
+    va.set_pos_to_posf();
+    va.m_is_rounded = true;
 }
 
 std::optional<std::vector<uint8_t>> TetOptimizerMesh::finish_volume_history(

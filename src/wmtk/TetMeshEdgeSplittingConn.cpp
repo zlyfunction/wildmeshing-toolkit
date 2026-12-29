@@ -1,5 +1,7 @@
 #include <wmtk/TetMesh.h>
 #include <wmtk/history/History.hpp>
+#include <wmtk/history/TrackedRecorder.hpp>
+#include <wmtk/history/VolumeHistory.hpp>
 
 #include <algorithm>
 #include <wmtk/utils/TupleUtils.hpp>
@@ -110,8 +112,10 @@ bool wmtk::TetMesh::split_edge(const Tuple& loc0, std::vector<Tuple>& new_edges)
 
         return op_refused(OpKind::split, refused);
     }
+    const size_t vn = size_t(v_id);
+    const bool split_rounded_off_edge = (m_surface_history || m_volume_history) &&
+                                        split_prepare_exact_midpoint_for_history(v1_id, v2_id, vn);
     if (m_surface_history) {
-        const size_t vn = size_t(v_id);
         surface_history_commit(
             history::EditKind::split_edge,
             {v1_id, v2_id, vn},
@@ -119,8 +123,26 @@ bool wmtk::TetMesh::split_edge(const Tuple& loc0, std::vector<Tuple>& new_edges)
             false);
     }
     if (m_curve_history) {
-        const size_t vn = size_t(v_id);
         curve_history_commit(history::EditKind::split_edge, {v1_id, v2_id, vn}, {v1_id, v2_id, vn});
+    }
+    if (split_rounded_off_edge) {
+        if (m_volume_history) volume_history_before({vn});
+        split_restore_rounded_after_history(vn);
+        if (m_surface_history) {
+            history::TrackedSurfaceRecorder::Change c;
+            c.kind = history::EditKind::move_vertices;
+            c.written = {vn};
+            const auto edits = m_surface_history->commit(std::move(c));
+            if (m_volume_history) {
+                volume_history_commit(history::VolumeOp::smooth, edits, {vn}, {vn});
+            }
+        }
+        if (m_curve_history) {
+            history::TrackedCurveRecorder::Change c;
+            c.kind = history::EditKind::move_vertices;
+            c.written = {vn};
+            m_curve_history->commit(std::move(c));
+        }
     }
     release_protect_attributes();
 

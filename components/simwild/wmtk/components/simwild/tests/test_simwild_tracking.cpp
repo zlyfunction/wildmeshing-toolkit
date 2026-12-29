@@ -9,9 +9,11 @@
 #include <wmtk/components/tracking/volume_geometry.hpp>
 #include <wmtk/components/tracking/volume_io.hpp>
 #include <wmtk/history/History.hpp>
+#include <wmtk/history/Replay.hpp>
 #include <wmtk/history/VolumeHistory.hpp>
 #include <wmtk/io/mesh_io.hpp>
 #include <wmtk/io/tagged_mesh_data.hpp>
+#include <wmtk/utils/Rational.hpp>
 
 #include <igl/readOBJ.h>
 #include <catch2/catch_test_macros.hpp>
@@ -878,4 +880,132 @@ TEST_CASE("simwild-volume-round-trip-culprit", "[.simwild-culprit]")
             WARN("tail " << at[0].tail.size() << "\n" << full.trace(hi - 1, at[0].position));
         }
     }
+}
+
+TEST_CASE("simwild-split-midpoint-rounding-in-volume-history", "[simwild][tracking]")
+{
+    // Regression test: when a tracked surface edge is split and its rounded double midpoint `hi`
+    // differs from the exact midpoint `hi + lo`, SurfaceHistory must record the split_edge at
+    // `hi + lo` (strictly on the split segment) followed by a move_vertices + VolumeOp::smooth
+    // from `hi + lo` to `hi`, so both histories agree with the exact mesh positions throughout.
+    const fs::path dir = fs::current_path() / "simwild_split_midpoint_rounding";
+    fs::create_directories(dir);
+    const fs::path sphere = fs::path(WMTK_DATA_DIR) / "models" / "sphere.obj";
+    const fs::path out_stem = dir / "sphere";
+
+    simwild::simwild({
+        {"application", "simwild"},
+        {"operation", "remeshing"},
+        {"input", {sphere.string()}},
+        {"output", out_stem.string()},
+        {"history_output", out_stem.string() + ".wmtkhist"},
+        {"volume_history_output", out_stem.string() + ".wmtkvol"},
+        {"length_rel", 0.08},
+        {"eps_rel", 1e-2},
+        {"stop_energy", 10},
+        {"max_iterations", 1},
+        {"lattice_jitter", false},
+    });
+
+    const auto sh = history::SurfaceHistory::load(out_stem.string() + ".wmtkhist");
+    const auto vh = history::VolumeHistory::load(out_stem.string() + ".wmtkvol");
+    const auto out_mesh = tracking::read_tet_mesh(out_stem.string() + ".msh");
+
+    using Rat = wmtk::Rational;
+    using ExactPt = std::array<Rat, 3>;
+    auto exact_on_open_segment = [](const ExactPt& a, const ExactPt& b, const ExactPt& p) {
+        ExactPt ab = {{b[0] - a[0], b[1] - a[1], b[2] - a[2]}};
+        ExactPt ap = {{p[0] - a[0], p[1] - a[1], p[2] - a[2]}};
+        if ((ab[1] * ap[2] - ab[2] * ap[1]).get_sign() != 0 ||
+            (ab[2] * ap[0] - ab[0] * ap[2]).get_sign() != 0 ||
+            (ab[0] * ap[1] - ab[1] * ap[0]).get_sign() != 0) {
+            return false;
+        }
+        for (int d = 0; d < 3; ++d) {
+            if (ab[d].get_sign() != 0) {
+                Rat t = ap[d] / ab[d];
+                return t > Rat(0.0) && t < Rat(1.0);
+            }
+        }
+        return false;
+    };
+
+    history::Replay rp(sh);
+    size_t cursor = 0;
+    while (cursor < vh.surface_edit_offset && cursor < sh.edits.size()) {
+        rp.apply(sh.edits[cursor++]);
+    }
+    auto cur_pos = [&](uint64_t sv) -> ExactPt {
+        const Eigen::Vector3d hi = rp.vertices()[sv];
+        const Eigen::Vector3d lo =
+            (sv < rp.vertices_lo().size()) ? rp.vertices_lo()[sv] : Eigen::Vector3d::Zero();
+        return {{Rat(hi[0]) + Rat(lo[0]), Rat(hi[1]) + Rat(lo[1]), Rat(hi[2]) + Rat(lo[2])}};
+    };
+
+    size_t unrec_split_total = 0, unrec_split_off_edge = 0, unrec_non_split = 0;
+    size_t mismatch_before = 0, mismatch_after = 0, split_round_vol_moves = 0;
+
+    auto advance_unrec = [&](size_t target) {
+        while (cursor < target && cursor < sh.edits.size()) {
+            const auto& se = sh.edits[cursor];
+            if (se.kind == history::EditKind::split_edge) {
+                ++unrec_split_total;
+                const ExactPt pa = cur_pos(se.v[0]);
+                const ExactPt pb = cur_pos(se.v[1]);
+                rp.apply(se);
+                const ExactPt pw = cur_pos(se.v[2]);
+                if (!exact_on_open_segment(pa, pb, pw)) ++unrec_split_off_edge;
+            } else if (se.kind == history::EditKind::consolidate) {
+                rp.apply(se);
+            } else {
+                ++unrec_non_split;
+                rp.apply(se);
+            }
+            ++cursor;
+        }
+    };
+
+    for (const auto& e : vh.edits) {
+        const size_t abs_first = size_t(vh.surface_edit_offset + e.first_edit);
+        advance_unrec(abs_first);
+        if (e.op == history::VolumeOp::smooth && e.n_edits == 1 && !e.positions_lo.empty() &&
+            abs_first > 0 && sh.edits[abs_first - 1].kind == history::EditKind::split_edge &&
+            sh.edits[abs_first].kind == history::EditKind::move_vertices) {
+            ++split_round_vol_moves;
+        }
+        const auto ep_b = e.exact_positions();
+        for (size_t k = 0; k < e.surface_before.size(); ++k) {
+            const uint64_t sv = e.surface_before[k];
+            if (sv == history::kNoVertex) continue;
+            if (sv >= rp.vertices().size() || cur_pos(sv) != ep_b[k]) ++mismatch_before;
+        }
+        const size_t end_se = abs_first + size_t(e.n_edits);
+        while (cursor < end_se && cursor < sh.edits.size()) rp.apply(sh.edits[cursor++]);
+        const auto ep_a = e.exact_positions_after();
+        for (size_t k = 0; k < e.surface_after.size(); ++k) {
+            const uint64_t sv = e.surface_after[k];
+            if (sv == history::kNoVertex) continue;
+            if (sv >= rp.vertices().size() || cur_pos(sv) != ep_a[k]) ++mismatch_after;
+        }
+    }
+    advance_unrec(sh.edits.size());
+
+    // Final replayed surface vertex positions must match the written output mesh.
+    size_t final_pos_mismatch = 0;
+    for (size_t sv = 0; sv < sh.output_vertex_ids.size(); ++sv) {
+        const uint64_t ov = sh.output_vertex_ids[sv];
+        if (ov == history::kNoVertex) continue;
+        if (ov >= size_t(out_mesh.V.rows()) ||
+            rp.vertices()[sv] != out_mesh.V.row(Eigen::Index(ov)).transpose()) {
+            ++final_pos_mismatch;
+        }
+    }
+
+    CHECK(unrec_split_total > 0);
+    CHECK(split_round_vol_moves > 0);
+    CHECK(unrec_split_off_edge == 0);
+    CHECK(unrec_non_split == 0);
+    CHECK(mismatch_before == 0);
+    CHECK(mismatch_after == 0);
+    CHECK(final_pos_mismatch == 0);
 }

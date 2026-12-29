@@ -1436,14 +1436,22 @@ protected:
     // Equivalent to round() on the tuple get_vertices() would have yielded: round() reads only
     // the vid and the one-ring, and the one-ring query is answered from
     // m_vertex_connectivity[vid] regardless of which cell the tuple names.
-    bool round_vertex(const size_t vid) override { return round(tuple_from_vertex(vid)); }
+    bool round_vertex(const size_t vid) override
+    {
+        return record_vertex_move_with_volume_history(vid, [&] {
+            return round(tuple_from_vertex(vid));
+        });
+    }
     /// With zero_width_envelope, a vertex not rounded whose rounding would leave the input
     /// (held_at_vertex() at its double position): kept exact on purpose.
     bool vertex_kept_exact(const size_t vid) override;
     void rounded_outside_operations(const std::vector<size_t>& vids) override
     {
-        history_record_moves(vids);
+        if (!has_volume_history()) history_record_moves(vids);
     }
+    bool split_prepare_exact_midpoint_for_history(size_t v1_id, size_t v2_id, size_t v_new)
+        override;
+    void split_restore_rounded_after_history(size_t v_new) override;
 
 public:
     bool is_edge_on_surface(const Tuple& loc);
@@ -2172,6 +2180,7 @@ protected:
         size_t v2_id = 0;
         bool is_edge_on_surface = false;
         bool is_edge_open_boundary = false;
+        bool split_was_midpoint = false;
         /// The split edge's tags, kinds and input sets; its two halves get them.
         FeatureEdgeAttributes edge_tags;
         size_t edge_order = 0;

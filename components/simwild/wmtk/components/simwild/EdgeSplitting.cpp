@@ -284,7 +284,8 @@ bool SimWildMesh::split_adjust_position(const size_t v_new, const std::vector<Tu
     if (m_edge_split_at.local()) return true;
     if (m_edge_split_fraction) {
         // tight_seal_geom's simplicial embedding: at the fraction from the lower-id end
-        const auto& c = split_cache.local();
+        auto& c = split_cache.local();
+        c.split_was_midpoint = false;
         place_split_vertex_at(
             v_new,
             std::min(c.v1_id, c.v2_id),
@@ -294,6 +295,7 @@ bool SimWildMesh::split_adjust_position(const size_t v_new, const std::vector<Tu
         return true;
     }
     if (!m_voronoi_split_fn || !m_vertex_attribute[v_new].m_is_rounded) return true;
+    split_cache.local().split_was_midpoint = false;
 
     const auto& shared_cache = split_cache.local();
     const size_t v1 = shared_cache.v1_id;

@@ -677,6 +677,11 @@ public:
     void set_volume_history_low(std::function<Eigen::Vector3d(size_t)> low);
     /// Stop recording the volume. The recorder keeps what it has.
     void stop_volume_history();
+    /// Whether volume history recording is currently active.
+    bool has_volume_history() const { return bool(m_volume_history); }
+    /// Execute a single-vertex move outside smooth_vertex() (e.g., deferred rounding sweep) and
+    /// record it in both SurfaceHistory and VolumeHistory when volume recording is active.
+    bool record_vertex_move_with_volume_history(size_t vid, const std::function<bool()>& do_move);
     /// Vertices `vids` moved outside any operation (a rounding sweep, say): the surface and curve
     /// histories being recorded take their new positions as a move (of those on the complex
     /// whose position or low part changed). The volume history needs none: each of its edits
@@ -687,6 +692,16 @@ public:
     virtual std::vector<int64_t> tet_tags(size_t tid) const { return {}; }
     /// Every tracked face, oriented by orient_tracked_face().
     std::vector<std::array<size_t, 3>> tracked_faces() const;
+    /// Optional hooks called around split_edge() history commits: when a tracked-surface split
+    /// vertex was rounded off the exact midpoint, prepare temporarily holds the exact midpoint so
+    /// split_edge commits at hi + lo, and restore returns to the rounded position hi for the
+    /// follow-up move_vertices + VolumeOp::smooth record.
+    virtual bool
+    split_prepare_exact_midpoint_for_history(size_t /*v1_id*/, size_t /*v2_id*/, size_t /*v_new*/)
+    {
+        return false;
+    }
+    virtual void split_restore_rounded_after_history(size_t /*v_new*/) {}
     /// Whether local face `j` of tet `tid` is tracked surface, for a surface history. None is,
     /// unless an application says so.
     virtual bool is_tracked_face(size_t tid, int j) const { return false; }

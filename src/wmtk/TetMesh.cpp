@@ -1794,6 +1794,34 @@ void TetMesh::stop_volume_history()
     m_volume_history.reset();
 }
 
+bool TetMesh::record_vertex_move_with_volume_history(
+    const size_t vid,
+    const std::function<bool()>& do_move)
+{
+    if (!m_volume_history) return do_move();
+    volume_history_before({vid});
+    if (!do_move()) {
+        m_volume_history->before.local() = {};
+        return false;
+    }
+    if (m_surface_history) {
+        history::TrackedSurfaceRecorder::Change c;
+        c.kind = history::EditKind::move_vertices;
+        c.written = {vid};
+        const auto edits = m_surface_history->commit(std::move(c));
+        volume_history_commit(history::VolumeOp::smooth, edits, {vid}, {vid});
+    } else {
+        m_volume_history->before.local() = {};
+    }
+    if (m_curve_history) {
+        history::TrackedCurveRecorder::Change c;
+        c.kind = history::EditKind::move_vertices;
+        c.written = {vid};
+        m_curve_history->commit(std::move(c));
+    }
+    return true;
+}
+
 size_t TetMesh::resync_surface_history()
 {
     return m_surface_history ? m_surface_history->resync(tracked_faces()) : 0;

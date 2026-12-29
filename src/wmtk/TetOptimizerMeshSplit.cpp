@@ -280,6 +280,7 @@ bool TetOptimizerMesh::split_edge_after(const Tuple& loc)
 
     /// check inversion & rounding
     // A caller's EdgeSplitAt, on this thread, in place of the midpoint.
+    cache.split_was_midpoint = false;
     if (const auto& split_at = m_edge_split_at.local()) {
         if (split_at->from != v1_id && split_at->from != v2_id) {
             log_and_throw_error(
@@ -291,6 +292,7 @@ bool TetOptimizerMesh::split_edge_after(const Tuple& loc)
         const size_t to = split_at->from == v1_id ? v2_id : v1_id;
         place_split_vertex_at(v_id, split_at->from, to, split_at->fraction, locs);
     } else {
+        cache.split_was_midpoint = true;
         m_vertex_attribute[v_id].m_posf =
             (m_vertex_attribute[v1_id].m_posf + m_vertex_attribute[v2_id].m_posf) / 2;
         m_vertex_attribute[v_id].m_is_rounded = true;
