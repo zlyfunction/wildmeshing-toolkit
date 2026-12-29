@@ -2024,13 +2024,16 @@ TEST_CASE("volume-map-certify-catches-double-blind-spot", "[volume_map]")
     CHECK(vm.stats().uncertified == 0);
 
     // High-accuracy inverse (min_level >= 1, K >= 2) to measure true source-space error.
+    // Do not require !there[0].tail.empty(): because store() truncates *fin_hi toward zero via
+    // mpq_get_d(), the rounded double position already lands on the stationary side of z = 0
+    // (true_back error ~2.2e-16), so platforms with FMA (e.g. AppleClang ARM64) legitimately
+    // certify L = 0 without adding a tail, whereas the pre-fix code fails true_back by ~0.0625.
     VolumeMapOptions exact_opts;
     exact_opts.source_accuracy = 1e-20;
     VolumeMap vm_exact(sh, vh, exact_opts);
     const auto true_back = vm_exact.to_input(there);
     REQUIRE(true_back.size() == 1);
     CHECK((true_back[0].position - pt.position).norm() < 1e-11);
-    CHECK(!there[0].tail.empty());
 }
 
 TEST_CASE("volume-map-collapse-sliver-certify-blind-spot", "[volume_map]")
