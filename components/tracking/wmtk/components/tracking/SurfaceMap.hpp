@@ -320,12 +320,14 @@ private:
     map(std::vector<SurfacePoint> points, bool forward, MapWarnings* warnings) const;
     struct Raw;
     /// map(), before the points are stored and certified. `share`, if given, scales each point's
-    /// accuracy at every step.
+    /// accuracy at every step; `tails`, if given, supplies full multi-term barycentric tails
+    /// (as stored on SurfaceSegment) instead of single-double SurfacePoint::lo.
     Raw map_raw(
         std::vector<SurfacePoint> points,
         bool forward,
         MapWarnings* warnings,
-        const std::vector<double>* share) const;
+        const std::vector<double>* share,
+        const std::vector<const BaryTail*>* tails = nullptr) const;
     std::vector<std::vector<SurfaceCurve>>
     map_curves(const std::vector<SurfaceCurve>& curves, bool forward, MapWarnings* warnings) const;
     /// map_curves(), once, before it is certified: `accuracy` scales, per segment given (numbered

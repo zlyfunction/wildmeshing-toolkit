@@ -889,3 +889,66 @@ TEST_CASE("surface-curves-exact-distance-underflow", "[surfaces][tracking]")
     CHECK(wc.total() == 0);
     REQUIRE(curves_out.size() == 1);
 }
+
+TEST_CASE("surface-curves-certify-preserves-multi-term-tail", "[surfaces][tracking]")
+{
+    // Regression test for #79954 (edges_to_input curve 4901 mapped back with curves_to_output):
+    // When an output curve endpoint requires >= 2 tail terms (> 106 bits) to satisfy
+    // source_accuracy, SurfaceMap::map_curves() used to collapse (*seg.tail)[end] into a single
+    // double SurfacePoint::lo before calling map_raw(), discarding the 2nd+ tail terms and raising
+    // false imprecise warnings even though the stored curve itself maps back accurately.
+    history::SurfaceHistory h;
+    h.vertices = {
+        {0.0, 0.0, 0.0},
+        {1.0, 0.0, 0.0},
+        {1.0, 1.0, 0.0},
+        {0.0, 1.0, 0.0},
+        {0.5, 0.5, 0.0},
+    };
+    h.vertex_alive = {1, 1, 1, 1, 1};
+    h.faces = {{0, 1, 4}, {1, 2, 4}, {2, 3, 4}, {3, 0, 4}};
+    h.face_alive = {1, 1, 1, 1};
+    // Two smoothing edits so certification must preserve multi-term tails across multiple steps.
+    h.edits.push_back(history::Edit{
+        history::EditKind::move_vertices,
+        {},
+        {},
+        {{4, Eigen::Vector3d(0.7, 0.3, 0.0), Eigen::Vector3d::Zero()}}});
+    h.edits.push_back(history::Edit{
+        history::EditKind::move_vertices,
+        {},
+        {},
+        {{4, Eigen::Vector3d(0.35, 0.65, 0.0), Eigen::Vector3d::Zero()}}});
+
+    tracking::SurfaceMapOptions opts;
+    opts.certify = true;
+    opts.source_accuracy = 0x1p-120; // finer than 106-bit double-double -> forces >= 2 tail terms
+    const SurfaceMap map(h, opts);
+    REQUIRE(map.build_warnings().total() == 0);
+
+    const tracking::SurfaceCurve curve = {tracking::SurfaceSegment{
+        0,
+        {Eigen::Vector3d(0.6, 0.2, 0.2), Eigen::Vector3d(0.2, 0.6, 0.2)}}};
+    tracking::MapWarnings wf, wb;
+    const auto out = map.curves_to_output({curve}, &wf);
+    REQUIRE(out.size() == 1);
+    REQUIRE(out[0].size() == 1);
+    REQUIRE(!out[0][0].empty());
+    size_t max_tail = 0;
+    for (const auto& seg : out[0][0]) {
+        if (seg.tail) {
+            max_tail = std::max(max_tail, (*seg.tail)[0].size());
+            max_tail = std::max(max_tail, (*seg.tail)[1].size());
+        }
+    }
+    CHECK(max_tail >= 2);
+    CHECK(wf.imprecise == 0);
+    CHECK(wf.total() == 0);
+
+    // Round-trip back with curves_to_input must also succeed with 0 warnings.
+    const auto back = map.curves_to_input({out[0][0]}, &wb);
+    REQUIRE(back.size() == 1);
+    REQUIRE(back[0].size() == 1);
+    CHECK(wb.imprecise == 0);
+    CHECK(wb.total() == 0);
+}

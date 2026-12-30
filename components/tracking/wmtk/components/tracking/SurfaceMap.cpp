@@ -2601,13 +2601,16 @@ struct SurfaceMap::Raw
     std::vector<SurfacePoint> pts;
     std::vector<char> computed;
     std::vector<Eigen::Matrix3d> K;
+    /// Full barycentric tails of the mapped points when `map_raw` is given input `tails`.
+    std::vector<BaryTail> tails;
 };
 
 SurfaceMap::Raw SurfaceMap::map_raw(
     std::vector<SurfacePoint> pts,
     const bool forward,
     MapWarnings* warnings,
-    const std::vector<double>* share) const
+    const std::vector<double>* share,
+    const std::vector<const BaryTail*>* tails) const
 {
     // Counted for this call alone: the map itself is never written, so several threads may map
     // through it at once.
@@ -2631,6 +2634,38 @@ SurfaceMap::Raw SurfaceMap::map_raw(
     for (size_t i = 0; i < pts.size(); ++i) {
         lo[i] = pts[i].lo;
         pts[i].lo.setZero();
+    }
+    // When full multi-term tails are provided (curve certification), keep all terms through every
+    // step via stored_of() / terms_of() rather than collapsing them into a single double lo.
+    std::vector<BaryTail> cur_tails;
+    std::vector<double> tail_tol;
+    if (tails) {
+        cur_tails.resize(pts.size());
+        tail_tol.assign(pts.size(), 1.);
+        for (size_t i = 0; i < pts.size(); ++i) {
+            if ((*tails)[i] && !(*tails)[i]->empty()) {
+                cur_tails[i] = *(*tails)[i];
+                lo[i] = cur_tails[i].front();
+                if (cur_tails[i].size() >= 2) {
+                    // Use the smallest nonzero tail entry across all coordinates so a tiny
+                    // coordinate (e.g. ~1e-26 with 2nd tail ~1e-59 beside a ~1 coordinate) keeps
+                    // its full precision in terms_of() on every step.
+                    double min_term = std::numeric_limits<double>::infinity();
+                    for (const Eigen::Vector3d& tv : cur_tails[i]) {
+                        for (int k = 0; k < 3; ++k) {
+                            const double m = std::abs(tv[k]);
+                            if (m > 0. && m < min_term) min_term = m;
+                        }
+                    }
+                    const double sum = pts[i].bary.sum();
+                    tail_tol[i] = (sum > 0. && std::isfinite(min_term))
+                                      ? std::min(1., 0.25 * (min_term / sum))
+                                      : 0.;
+                }
+            } else if ((lo[i].array() != 0).any()) {
+                cur_tails[i].push_back(lo[i]);
+            }
+        }
     }
     // Whether a point was computed anew (not only carried as it was): such a point is scaled to
     // sum 1 at the end; one never computed keeps its doubles.
@@ -2760,6 +2795,10 @@ SurfaceMap::Raw SurfaceMap::map_raw(
                     K[i] = K[i] * Gc * after;
                     pts[i] = {best_g, hi_of(best_l)};
                     lo[i] = lo_of(best_l);
+                    if (tails) {
+                        cur_tails[i].clear();
+                        if ((lo[i].array() != 0).any()) cur_tails[i].push_back(lo[i]);
+                    }
                     computed[i] = 1;
                     moved[best_g].push_back(i);
                 }
@@ -2783,16 +2822,23 @@ SurfaceMap::Raw SurfaceMap::map_raw(
                         // The piece of the face holding the point, where it lands after, and its
                         // coordinates there to within kPointAccuracy -- in doubles if their bound
                         // allows, exactly otherwise.
-                        const BaryTail tail = {lo[i]};
-                        const Hom b =
-                            stored_of(pts[i].bary, (lo[i].array() != 0).any() ? &tail : nullptr);
+                        const BaryTail single_lo = {lo[i]};
+                        const BaryTail* in_tail =
+                            tails ? (cur_tails[i].empty() ? nullptr : &cur_tails[i])
+                                  : ((lo[i].array() != 0).any() ? &single_lo : nullptr);
+                        const Hom b = stored_of(pts[i].bary, in_tail);
                         bool inside = true, fresh = false;
                         Eigen::Matrix3d Kn = K[i];
-                        // The point after, as a double-double, if its bound is within
-                        // kPointAccuracy and within its share of what the point it stands for
-                        // allows.
-                        const auto image =
-                            [&]() -> std::optional<std::pair<SurfacePoint, Eigen::Vector3d>> {
+                        // The point after, as a double-double (or multi-term tail when `tails` is
+                        // given), if its bound is within kPointAccuracy and within its share of
+                        // what the point it stands for allows.
+                        struct StepImage
+                        {
+                            SurfacePoint pt;
+                            Eigen::Vector3d low;
+                            BaryTail tail;
+                        };
+                        const auto image = [&]() -> std::optional<StepImage> {
                             const auto [piece, l] = g->piece_of(b, first, last);
                             const HWalkPoint at = g->land(piece, l, inside);
                             const Hom h = in_face(to[at.tri], at.bary);
@@ -2801,22 +2847,51 @@ SurfaceMap::Raw SurfaceMap::map_raw(
                                 kPointAccuracy,
                                 (share ? (*share)[i] : 1.) * kStepShare *
                                     source_tolerance(sensitivity(Kn), m_source_accuracy * scale));
+                            const double eff_tol = tails ? std::min(tol, tail_tol[i]) : tol;
                             Eigen::Vector3d v = h.v, low = h.lo;
+                            BaryTail out_tail;
                             fresh = !h.stored || at.rescale;
                             if (h.x) {
-                                for (int k = 0; k < 3; ++k) {
-                                    v[k] = (*h.x)[k].to_double();
-                                    low[k] = ((*h.x)[k] - Dyadic(v[k])).to_double();
+                                if (tails) {
+                                    auto out_t = terms_of(h, eff_tol);
+                                    if (!out_t) return std::nullopt;
+                                    if (!h.stored && out_t->second.empty() && h.zeros() < 2) {
+                                        Eigen::Vector3d next = Eigen::Vector3d::Zero();
+                                        for (int k = 0; k < 3; ++k) {
+                                            if (out_t->first[k] != 0)
+                                                next[k] = ((*h.x)[k] - Dyadic(out_t->first[k]))
+                                                              .to_double();
+                                        }
+                                        if ((next.array() != 0).any())
+                                            out_t->second.push_back(next);
+                                    }
+                                    v = out_t->first;
+                                    out_tail = std::move(out_t->second);
+                                    low = out_tail.empty() ? Eigen::Vector3d::Zero()
+                                                           : out_tail.front();
+                                } else {
+                                    for (int k = 0; k < 3; ++k) {
+                                        v[k] = (*h.x)[k].to_double();
+                                        low[k] = ((*h.x)[k] - Dyadic(v[k])).to_double();
+                                    }
                                 }
-                            } else if (!(h.e.maxCoeff() <= tol * h.v.sum())) {
+                            } else if (!(h.e.maxCoeff() <= eff_tol * h.v.sum())) {
                                 return std::nullopt;
+                            } else if (tails && (low.array() != 0).any()) {
+                                out_tail.push_back(low);
                             }
-                            return std::pair{SurfacePoint{to[at.tri].fid, v}, low};
+                            return StepImage{
+                                SurfacePoint{to[at.tri].fid, v},
+                                low,
+                                std::move(out_tail)};
                         };
-                        // In double-doubles, else exactly.
-                        std::optional<std::pair<SurfacePoint, Eigen::Vector3d>> p;
-                        for (int level = exact::kDoubleDouble; level <= exact::kExact && !p;
-                             ++level) {
+                        // In double-doubles, else exactly (multi-term input tails start exact so
+                        // their terms beyond double-double are never discarded by an early step).
+                        std::optional<StepImage> p;
+                        const int start_level = (tails && cur_tails[i].size() >= 2)
+                                                    ? exact::kExact
+                                                    : exact::kDoubleDouble;
+                        for (int level = start_level; level <= exact::kExact && !p; ++level) {
                             exact::clear_undecided();
                             const exact::Precision precision{exact::Level(level)};
                             const auto q = image();
@@ -2824,11 +2899,12 @@ SurfaceMap::Raw SurfaceMap::map_raw(
                         }
                         exact::clear_undecided();
                         if (!inside) ++w.unlocated;
-                        pts[i] = p->first;
-                        lo[i] = p->second;
+                        pts[i] = p->pt;
+                        lo[i] = p->low;
+                        if (tails) cur_tails[i] = std::move(p->tail);
                         K[i] = Kn;
                         computed[i] = computed[i] || fresh;
-                        landed.emplace_back(p->first.face, i);
+                        landed.emplace_back(p->pt.face, i);
                     }
                     on_face.erase(it);
                 }
@@ -2850,12 +2926,16 @@ SurfaceMap::Raw SurfaceMap::map_raw(
     } else {
         for (auto it = m_steps.rbegin(); it != m_steps.rend(); ++it) visit(*it);
     }
-    // Scaled to sum 1, in double-doubles.
+    // Scaled to sum 1, in double-doubles (multi-term tails stay exact as homogeneous coordinates).
     for (size_t i = 0; i < pts.size(); ++i) {
         if (pts[i].face == kNone) continue;
         if (!computed[i]) {
             // Never computed: as given.
             pts[i].lo = lo[i];
+            continue;
+        }
+        if (tails && cur_tails[i].size() >= 2) {
+            pts[i].lo = cur_tails[i].front();
             continue;
         }
         Hom h = Hom::of(pts[i].bary);
@@ -2874,15 +2954,20 @@ SurfaceMap::Raw SurfaceMap::map_raw(
             }
             pts[i].bary = n.v;
             pts[i].lo = n.lo;
+            if (tails) {
+                cur_tails[i].clear();
+                if ((pts[i].lo.array() != 0).any()) cur_tails[i].push_back(pts[i].lo);
+            }
             continue;
         }
         const double sum = (pts[i].bary.sum() + lo[i].sum());
         for (int k = 0; k < 3; ++k) {
             pts[i].bary[k] = pts[i].bary[k] == 0 ? 0. : (pts[i].bary[k] / sum + lo[i][k] / sum);
         }
+        if (tails) cur_tails[i].clear();
     }
     if (warnings) *warnings = w;
-    return Raw{std::move(pts), std::move(computed), std::move(K)};
+    return Raw{std::move(pts), std::move(computed), std::move(K), std::move(cur_tails)};
 }
 
 namespace {
@@ -3066,18 +3151,21 @@ std::vector<std::vector<SurfaceCurve>> SurfaceMap::map_curves(
     const double allowed = m_source_accuracy * scale;
     const auto& vertices = forward ? m_in_vertices : m_out_vertices;
     const auto& faces = forward ? m_in_faces : m_out_faces;
-    const auto position = [&](const SurfaceSegment& seg, const int end) {
-        ExactPosition x =
-            exact_position(vertices, faces[seg.face], seg.bary[end], Eigen::Vector3d::Zero());
-        if (seg.tail) {
-            for (const Eigen::Vector3d& t : (*seg.tail)[end]) {
-                const ExactPosition more =
-                    exact_position(vertices, faces[seg.face], t, Eigen::Vector3d::Zero());
-                x.sum = x.sum + more.sum;
-                for (int d = 0; d < 3; ++d) x.x[d] = x.x[d] + more.x[d];
+    const auto position_with_tail =
+        [&](const uint64_t face, const Eigen::Vector3d& bary, const BaryTail* tail) {
+            ExactPosition x = exact_position(vertices, faces[face], bary, Eigen::Vector3d::Zero());
+            if (tail) {
+                for (const Eigen::Vector3d& t : *tail) {
+                    const ExactPosition more =
+                        exact_position(vertices, faces[face], t, Eigen::Vector3d::Zero());
+                    x.sum = x.sum + more.sum;
+                    for (int d = 0; d < 3; ++d) x.x[d] = x.x[d] + more.x[d];
+                }
             }
-        }
-        return x;
+            return x;
+        };
+    const auto position = [&](const SurfaceSegment& seg, const int end) {
+        return position_with_tail(seg.face, seg.bary[end], seg.tail ? &(*seg.tail)[end] : nullptr);
     };
     // Each given segment's share of the accuracy its points are kept to: 1 at first, less for
     // one whose image, mapped back, does not return to it.
@@ -3090,19 +3178,19 @@ std::vector<std::vector<SurfaceCurve>> SurfaceMap::map_curves(
             if (warnings) *warnings = w;
             return out;
         }
-        // Every point of the image is mapped back as a point, and must be on the segment it came
-        // from, to within `allowed`. The estimate behind what a point is kept to cannot
-        // promise that -- a curve along an edge has another face on its other side, mapped
-        // otherwise -- so it is checked, and the segments that fail are mapped again, their points
-        // kept more precisely.
+        // Every point of the image is mapped back as a point with its full stored tail, and must
+        // be on the segment it came from, to within `allowed`. The estimate behind what a point is
+        // kept to cannot promise that -- a curve along an edge has another face on its other side,
+        // mapped otherwise -- so it is checked, and the segments that fail are mapped again, their
+        // points kept more precisely.
         std::vector<SurfacePoint> pts;
+        std::vector<const BaryTail*> pt_tails;
+        std::vector<double> back_share;
         std::vector<size_t> of;
         const auto point = [&](const SurfaceSegment& seg, const int end, const size_t origin) {
-            SurfacePoint p{seg.face, seg.bary[end]};
-            if (seg.tail) {
-                for (const Eigen::Vector3d& t : (*seg.tail)[end]) p.lo += t;
-            }
-            pts.push_back(p);
+            pts.push_back(SurfacePoint{seg.face, seg.bary[end]});
+            pt_tails.push_back(seg.tail ? &(*seg.tail)[end] : nullptr);
+            back_share.push_back(accuracy[origin]);
             of.push_back(origin);
         };
         for (size_t c = 0; c < out.size(); ++c) {
@@ -3114,7 +3202,12 @@ std::vector<std::vector<SurfaceCurve>> SurfaceMap::map_curves(
                 }
             }
         }
-        const Raw back = map_raw(std::move(pts), !forward, nullptr, nullptr);
+        const Raw back = map_raw(
+            std::move(pts),
+            !forward,
+            nullptr,
+            round > 0 ? &back_share : nullptr,
+            &pt_tails);
         std::unordered_map<size_t, std::pair<ExactPosition, ExactPosition>> ends;
         std::unordered_map<size_t, double> worst; // per failing segment, how far off (of allowed)
         size_t failing = 0;
@@ -3125,7 +3218,7 @@ std::vector<std::vector<SurfaceCurve>> SurfaceMap::map_curves(
                 const auto [slot, fresh] = ends.try_emplace(of[j]);
                 if (fresh) slot->second = {position(*given[of[j]], 0), position(*given[of[j]], 1)};
                 off = exact_distance(
-                          exact_position(vertices, faces[b.face], b.bary, b.lo),
+                          position_with_tail(b.face, b.bary, &back.tails[j]),
                           slot->second.first,
                           slot->second.second) /
                       allowed;
