@@ -847,6 +847,12 @@ corners, no "small enough to ignore". Only how precisely a value is computed and
   stretch multiplies the error left in the other way (a tetwild history is not certified, see
   *Certified* above). Faces thinner than about 1e-32 of their patch are no better in double-double than
   1e-18 ones are in doubles.
+- **Cross-platform builds.** Because the local maps' layouts (SLIM, Tutte) and radial centres
+  use floating-point linear algebra, rebuilding a map from the same history with a different
+  compiler or CPU architecture can produce a slightly different (though still valid and
+  bijective) local map. Forward and inverse mapping should therefore be run with the same build
+  on the same platform. When sharing results across machines, pass the mapped outputs rather
+  than rebuilding the map on another machine and mapping back.
 
 Measured on 42 Thingi10K models and the bunny, isotropic remeshing, both directions (the
 `correctness.py` checks of the BijectiveRemesh scripts: every input edge mapped as a curve, plane
