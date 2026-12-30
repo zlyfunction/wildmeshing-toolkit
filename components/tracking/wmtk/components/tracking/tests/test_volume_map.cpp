@@ -3535,3 +3535,100 @@ TEST_CASE("volume-tracking-keeps-region-via-adaptive-precision", "[volume_map]")
     CHECK(vt_wrong.map().stats().tet_wrong_region == 1);
     CHECK(stats_report(vt_wrong.map().stats())["tet_wrong_region"] == 1);
 }
+
+TEST_CASE("volume-surface-rest-keeps-unlabeled-region", "[tracking][volume-map]")
+{
+    using namespace wmtk::history;
+    using namespace wmtk::components::tracking;
+
+    // Two regions sharing the interface z = 0:
+    //   mat0 (z >= 0): outer tet (0,1,2,3) subdivided around interior vertex 4 into 4 positive tets
+    //   mat1 (z <= 0): tet (0,2,1,5) below z = 0
+    // Smoothing interior vertex 4 touches only mat0 (!multi_region, R1 = {0,0,0,0}) while keeping
+    // the boundary of mat0 stationary. An unlabeled (kAnyRegion) triangle inside mat0 U mat1
+    // spanning z in [-0.8, +0.8] is split at z = 0: the z > 0 part lies in mat0 tets (labeled 0),
+    // while the remainder in z < 0 lies strictly in mat1 and must stay kAnyRegion (NOT 0).
+    const Eigen::Vector3d v0(0, 0, 0), v1(2, 0, 0), v2(0, 2, 0), v3(0, 0, 2);
+    const Eigen::Vector3d v4(0.4, 0.4, 0.6), v4_after(0.5, 0.45, 0.65);
+    const Eigen::Vector3d v5(0, 0, -2);
+
+    SurfaceHistory sh;
+    sh.vertices = {v0, v1, v2, v3, v5};
+    sh.vertex_alive.assign(5, 1);
+    sh.faces = {
+        {{0, 1, 2}}, // interface z = 0
+        {{0, 1, 3}},
+        {{1, 2, 3}},
+        {{2, 0, 3}},
+        {{0, 2, 4}},
+        {{2, 1, 4}},
+        {{1, 0, 4}},
+    };
+    sh.face_alive.assign(sh.faces.size(), 1);
+
+    VolumeHistory vh;
+    vh.regions = {{0}, {1}};
+    vh.tag_names[0] = "mat0";
+    vh.tag_names[1] = "mat1";
+    vh.surface = surface_key(sh);
+    {
+        // Single-region interior smooth strictly in mat0 (!multi_region, R1 = {0,0,0,0}).
+        VolumeEdit ve;
+        ve.op = VolumeOp::smooth;
+        ve.first_edit = 0;
+        ve.n_edits = 0;
+        ve.vertices = {0, 1, 2, 3, 4};
+        ve.positions = {v0, v1, v2, v3, v4};
+        ve.surface_before = {0, 1, 2, 3, kNoVertex};
+        ve.surface_after = {0, 1, 2, 3, kNoVertex};
+        ve.moved = {{4, v4_after}};
+        ve.tets = {
+            {{0, 1, 2, 4}},
+            {{0, 3, 1, 4}},
+            {{0, 2, 3, 4}},
+            {{1, 3, 2, 4}},
+        };
+        ve.regions = {0, 0, 0, 0};
+        ve.op_vertices = {4};
+        vh.edits.push_back(ve);
+    }
+
+    VolumeMap vmap(sh, std::move(vh));
+
+    // Unlabeled triangle strictly inside mat0 U mat1 on plane y = 0.2, crossing z = 0.
+    VolumeSurfaceMesh in;
+    in.vertices.resize(3);
+    in.vertices[0].position = Eigen::Vector3d(0.2, 0.2, 0.8);
+    in.vertices[1].position = Eigen::Vector3d(0.8, 0.2, 0.8);
+    in.vertices[2].position = Eigen::Vector3d(0.2, 0.2, -0.8);
+    in.triangles.push_back({{{0, 1, 2}}, 0, VolumePoint::kAnyRegion});
+
+    for (const bool fwd : {true, false}) {
+        VolumeSurfaceStats st;
+        const VolumeSurfaceMesh out =
+            fwd ? vmap.surfaces_to_output(in, &st, true) : vmap.surfaces_to_input(in, &st, true);
+        REQUIRE(!out.triangles.empty());
+        CHECK(st.ops_failed == 0);
+        CHECK(st.inconsistent_vertices == 0);
+        CHECK(st.stage0_unresolved == 0);
+        CHECK(st.stage0_tri_unresolved == 0);
+
+        size_t n_in_mat0 = 0, n_in_mat1 = 0;
+        for (const auto& t : out.triangles) {
+            const Eigen::Vector3d c =
+                (out.vertices[t.v[0]].position + out.vertices[t.v[1]].position +
+                 out.vertices[t.v[2]].position) /
+                3.0;
+            if (c.z() > 1e-6) {
+                ++n_in_mat0;
+                CHECK(t.region == 0);
+            } else if (c.z() < -1e-6) {
+                ++n_in_mat1;
+                // Remainder strictly in mat1 (outside the mat0 op) must stay unlabeled, NOT 0.
+                CHECK(t.region == VolumePoint::kAnyRegion);
+            }
+        }
+        CHECK(n_in_mat0 > 0);
+        CHECK(n_in_mat1 > 0);
+    }
+}

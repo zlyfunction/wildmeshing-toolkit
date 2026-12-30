@@ -5182,10 +5182,9 @@ VolumeSurfaceMesh VolumeMap::map_surfaces(
                 std::vector<uint32_t> ids;
                 ids.reserve(part.size());
                 for (const auto& v : part) ids.push_back(v.id);
-                const uint32_t reg =
-                    (polys[r.poly].region == VolumePoint::kAnyRegion && !multi_region)
-                        ? R1[0]
-                        : polys[r.poly].region;
+                // A remainder lies outside this operation's tets, so a single-region operation
+                // does not determine which region it belongs to in a multi-region mesh.
+                const uint32_t reg = polys[r.poly].region;
                 double rlip = polys[r.poly].lip_bound;
                 if (m_options.certify && op_amp > 1.0 && std::isfinite(rlip)) {
                     const auto pbx = box_of(part);
