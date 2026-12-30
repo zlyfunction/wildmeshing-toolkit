@@ -7486,6 +7486,16 @@ VolumeSurfaceMesh VolumeMap::map_surfaces(
         refresh_rem_meta(u);
         return changed;
     };
+    const auto promote_exact = [&](const size_t u) {
+        if (!u_has_rem[u]) return false;
+        VolumePoint& p = out.vertices[u];
+        p.exact = std::make_shared<const ExactPoint>(out_pos[u]);
+        emit_pos[u] = out_pos[u];
+        for (int d = 0; d < 3; ++d) rem[u][d] = Rat(0.);
+        u_exact[u] = 1;
+        refresh_rem_meta(u);
+        return true;
+    };
     for (size_t u = 0; u < out_pos.size(); ++u) {
         out.vertices[u].position = to_d(rem[u]);
         for (int d = 0; d < 3; ++d) {
@@ -7717,8 +7727,12 @@ VolumeSurfaceMesh VolumeMap::map_surfaces(
     const double diagonal = (m_grid_hi - m_grid_lo).stableNorm();
     const double acc_d = m_options.source_accuracy * diagonal;
     std::vector<uint32_t> v_reg;
-    // per vertex checked exactly: its number of terms when it passed (or unresolved, or none)
-    constexpr size_t kNotChecked = size_t(-1), kUnresolved = size_t(-2);
+    // per vertex checked exactly: its number of terms when it passed (or exact, unresolved, or
+    // none)
+    constexpr size_t kNotChecked = size_t(-1), kUnresolved = size_t(-2), kExactTag = size_t(-3);
+    const auto vert_precision_tag = [&](const size_t u) {
+        return u_exact[u] ? kExactTag : out.vertices[u].tail.size();
+    };
     std::vector<size_t> checked_terms(nv_c, kNotChecked);
     // The points back through the map, in chunks on num_threads tasks of the toolkit's pool:
     // each point is mapped on its own, and its result goes to its own index, so the result is
@@ -7829,14 +7843,14 @@ VolumeSurfaceMesh VolumeMap::map_surfaces(
                     d2 = d2 + df * df;
                 }
                 if (d2 <= acc2_q) {
-                    checked_terms[u] = out.vertices[u].tail.size();
+                    checked_terms[u] = vert_precision_tag(u);
                     continue;
                 }
                 const size_t before_t = out.vertices[u].tail.size();
                 if (before_t < kMaxCertTerms && u_has_rem[u]) extend_tail(u, 1);
                 if (u_exact[u]) {
                     // written exactly: its image is its source's
-                    checked_terms[u] = out.vertices[u].tail.size();
+                    checked_terms[u] = kExactTag;
                     continue;
                 }
                 if (out.vertices[u].tail.size() == before_t) {
@@ -7951,9 +7965,9 @@ VolumeSurfaceMesh VolumeMap::map_surfaces(
                 if (tri_proven_by_lip(ti)) {
                     const auto& tv = out.triangles[ti].v;
                     tri_checked_terms[ti] = {
-                        {out.vertices[tv[0]].tail.size(),
-                         out.vertices[tv[1]].tail.size(),
-                         out.vertices[tv[2]].tail.size()}};
+                        {vert_precision_tag(tv[0]),
+                         vert_precision_tag(tv[1]),
+                         vert_precision_tag(tv[2])}};
                     continue;
                 }
                 active_t.push_back(ti);
@@ -7978,6 +7992,7 @@ VolumeSurfaceMesh VolumeMap::map_surfaces(
             std::pair<std::vector<std::optional<ExactPoint>>, std::vector<char>> next_ref;
             std::vector<ExactPoint> next_ref_init;
             std::set<size_t> to_extend;
+            std::set<size_t> to_exact;
             std::vector<size_t> failed_idx;
             for (size_t m = 0; m < pending_t.size(); ++m) {
                 const size_t ti = pending_t[m];
@@ -8011,20 +8026,23 @@ VolumeSurfaceMesh VolumeMap::map_surfaces(
                 if (within_acc) {
                     const auto& tv = out.triangles[ti].v;
                     tri_checked_terms[ti] = {
-                        {out.vertices[tv[0]].tail.size(),
-                         out.vertices[tv[1]].tail.size(),
-                         out.vertices[tv[2]].tail.size()}};
+                        {vert_precision_tag(tv[0]),
+                         vert_precision_tag(tv[1]),
+                         vert_precision_tag(tv[2])}};
                     continue;
                 }
                 const auto& tv = out.triangles[ti].v;
-                bool can_extend = false;
+                bool can_improve = false;
                 for (const uint32_t u : tv) {
-                    if (out.vertices[u].tail.size() < kMaxCertTerms && u_has_rem[u]) {
-                        can_extend = true;
+                    if (!u_has_rem[u]) continue;
+                    can_improve = true;
+                    if (out.vertices[u].tail.size() < kMaxCertTerms) {
                         to_extend.insert(u);
+                    } else {
+                        to_exact.insert(u);
                     }
                 }
-                if (!can_extend) {
+                if (!can_improve) {
                     ++st.stage0_tri_unresolved;
                     tri_checked_terms[ti] = {{kUnresolved, kUnresolved, kUnresolved}};
                     continue;
@@ -8033,6 +8051,9 @@ VolumeSurfaceMesh VolumeMap::map_surfaces(
             }
             for (const size_t u : to_extend) {
                 if (extend_tail(u, 1)) extended.push_back(u);
+            }
+            for (const size_t u : to_exact) {
+                if (promote_exact(u)) extended.push_back(u);
             }
             for (const size_t m : failed_idx) {
                 next_t.push_back(pending_t[m]);
@@ -8056,14 +8077,13 @@ VolumeSurfaceMesh VolumeMap::map_surfaces(
             const auto& ct = tri_checked_terms[ti];
             if (ct[0] == kNotChecked || ct[0] == kUnresolved) continue;
             const auto& tv = out.triangles[ti].v;
-            if (out.vertices[tv[0]].tail.size() != ct[0] ||
-                out.vertices[tv[1]].tail.size() != ct[1] ||
-                out.vertices[tv[2]].tail.size() != ct[2]) {
+            if (vert_precision_tag(tv[0]) != ct[0] || vert_precision_tag(tv[1]) != ct[1] ||
+                vert_precision_tag(tv[2]) != ct[2]) {
                 if (tri_proven_by_lip(ti)) {
                     tri_checked_terms[ti] = {
-                        {out.vertices[tv[0]].tail.size(),
-                         out.vertices[tv[1]].tail.size(),
-                         out.vertices[tv[2]].tail.size()}};
+                        {vert_precision_tag(tv[0]),
+                         vert_precision_tag(tv[1]),
+                         vert_precision_tag(tv[2])}};
                 } else {
                     stale.push_back(ti);
                 }
@@ -8077,8 +8097,12 @@ VolumeSurfaceMesh VolumeMap::map_surfaces(
         std::vector<size_t> stale;
         for (size_t u = 0; u < nv_c; ++u) {
             const size_t c = checked_terms[u];
-            if (c != kNotChecked && c != kUnresolved && out.vertices[u].tail.size() != c) {
-                stale.push_back(u);
+            if (c != kNotChecked && c != kUnresolved && vert_precision_tag(u) != c) {
+                if (u_exact[u]) {
+                    checked_terms[u] = kExactTag;
+                } else {
+                    stale.push_back(u);
+                }
             }
         }
         st.stage0_rechecked += stale.size();
@@ -8701,10 +8725,13 @@ VolumeSurfaceMesh VolumeMap::map_surfaces(
                             return mx;
                         };
                         std::vector<char> tri_unres_flag(nt_c, 0);
+                        std::vector<char> vert_promoted_exact(nv_c, 0);
                         bool ref_up = most_s_terms(active_s) >= 3;
                         auto ref_r = map_s_batch(active_s, out_pos, ref_up ? 9 : 4);
                         while (!active_s.empty()) {
-                            // Drop samples whose incident triangles are all proven by tri_lip now.
+                            // Drop samples whose incident triangles are all proven by tri_lip now
+                            // (including triangles whose three corners are all exact), or whose own
+                            // corners are all exact after a successful reference map.
                             std::vector<size_t> keep_s;
                             std::pair<std::vector<std::optional<ExactPoint>>, std::vector<char>>
                                 keep_ref;
@@ -8712,14 +8739,18 @@ VolumeSurfaceMesh VolumeMap::map_surfaces(
                             keep_s.reserve(active_s.size());
                             for (size_t m = 0; m < active_s.size(); ++m) {
                                 const size_t s = active_s[m];
+                                const TriSample& sp = samples[s];
                                 bool any_unproven = false;
-                                for (const size_t ti : samples[s].tris) {
+                                for (const size_t ti : sp.tris) {
                                     if (!tri_proven_by_lip(ti)) {
                                         any_unproven = true;
                                         break;
                                     }
                                 }
                                 if (!any_unproven) continue;
+                                const bool sample_exact = !u_has_rem[sp.u0] && !u_has_rem[sp.u1] &&
+                                                          (sp.u2 == kNoCorner || !u_has_rem[sp.u2]);
+                                if (sample_exact && !ref_r.first.second[m]) continue;
                                 keep_s.push_back(s);
                                 keep_ref.first.push_back(std::move(ref_r.first.first[m]));
                                 keep_ref.second.push_back(ref_r.first.second[m]);
@@ -8741,6 +8772,7 @@ VolumeSurfaceMesh VolumeMap::map_surfaces(
                                 next_ref;
                             std::vector<ExactPoint> next_init;
                             std::set<size_t> to_ext;
+                            std::set<size_t> to_exact;
                             std::vector<size_t> retry_m;
                             for (size_t m = 0; m < active_s.size(); ++m) {
                                 const size_t s = active_s[m];
@@ -8759,18 +8791,20 @@ VolumeSurfaceMesh VolumeMap::map_surfaces(
                                     d2 = d2 + df * df;
                                 }
                                 if (d2 <= acc2_q) continue;
-                                bool can_ext = false;
+                                bool can_improve = false;
                                 const auto try_u = [&](const uint32_t u) {
-                                    if (out.vertices[u].tail.size() < kMaxCertTerms &&
-                                        u_has_rem[u]) {
-                                        can_ext = true;
+                                    if (!u_has_rem[u]) return;
+                                    can_improve = true;
+                                    if (out.vertices[u].tail.size() < kMaxCertTerms) {
                                         to_ext.insert(u);
+                                    } else {
+                                        to_exact.insert(u);
                                     }
                                 };
                                 try_u(sp.u0);
                                 try_u(sp.u1);
                                 if (sp.u2 != kNoCorner) try_u(sp.u2);
-                                if (!can_ext) {
+                                if (!can_improve) {
                                     for (const size_t ti : sp.tris) tri_unres_flag[ti] = 1;
                                     continue;
                                 }
@@ -8778,6 +8812,12 @@ VolumeSurfaceMesh VolumeMap::map_surfaces(
                             }
                             for (const size_t u : to_ext) {
                                 if (extend_tail(u, 1)) tri_ext.push_back(u);
+                            }
+                            for (const size_t u : to_exact) {
+                                if (promote_exact(u)) {
+                                    vert_promoted_exact[u] = 1;
+                                    tri_ext.push_back(u);
+                                }
                             }
                             for (const size_t m : retry_m) {
                                 next_s.push_back(active_s[m]);
@@ -8788,17 +8828,29 @@ VolumeSurfaceMesh VolumeMap::map_surfaces(
                             active_s = std::move(next_s);
                             ref_r = std::make_pair(std::move(next_ref), std::move(next_init));
                         }
+                        std::vector<size_t> recheck_promoted_tris;
                         for (const size_t ti : exact_tri_list) {
                             if (tri_unres_flag[ti]) {
                                 ++st.stage0_tri_unresolved;
                                 tri_checked_terms[ti] = {{kUnresolved, kUnresolved, kUnresolved}};
                             } else {
                                 const auto& tv = out.triangles[ti].v;
-                                tri_checked_terms[ti] = {
-                                    {out.vertices[tv[0]].tail.size(),
-                                     out.vertices[tv[1]].tail.size(),
-                                     out.vertices[tv[2]].tail.size()}};
+                                const bool any_promoted = vert_promoted_exact[tv[0]] ||
+                                                          vert_promoted_exact[tv[1]] ||
+                                                          vert_promoted_exact[tv[2]];
+                                if (any_promoted && !tri_proven_by_lip(ti)) {
+                                    recheck_promoted_tris.push_back(ti);
+                                } else {
+                                    tri_checked_terms[ti] = {
+                                        {vert_precision_tag(tv[0]),
+                                         vert_precision_tag(tv[1]),
+                                         vert_precision_tag(tv[2])}};
+                                }
                             }
+                        }
+                        if (!recheck_promoted_tris.empty()) {
+                            auto p_ext = check_triangles_exact(std::move(recheck_promoted_tris));
+                            tri_ext.insert(tri_ext.end(), p_ext.begin(), p_ext.end());
                         }
                     }
                 }

@@ -1686,12 +1686,12 @@ TEST_CASE("volume-surfaces-stage0-certifies-triangle-interior", "[volume_surface
         CHECK(err < 1e-14);
     }
 
-    SECTION("exceeding 8 tail terms reports stage0_tri_unresolved and throws under strict")
+    SECTION("exceeding 8 tail terms promotes corners to exact and resolves under strict")
     {
-        // With h = 2^-450, even 8 tail terms (~2^-470 remainder) are amplified to ~2^-22 >> 2^-50.
-        // Because c_after has x + y + z = -3 * 2^-450 and the 8-term remainder is ~2^-470, the
-        // emitted centroid stays strictly inside the squashed tet and cannot be certified within
-        // 8 tail terms.
+        // With h = 2^-450, 8 tail terms (~2^-470 remainder) are still amplified to ~2^-22 >> 2^-50.
+        // Instead of failing with stage0_tri_unresolved, Stage 0-tri promotes the failing 8-term
+        // corners to VolumePoint::exact and re-checks the triangle; once all corners are exact
+        // (zero residual), the emitted triangle is the exact image and resolves cleanly.
         const double h = std::ldexp(1.0, -450);
         const auto [sh, vh] = build_squashed(h);
         VolumeMapOptions opt;
@@ -1702,12 +1702,161 @@ TEST_CASE("volume-surfaces-stage0-certifies-triangle-interior", "[volume_surface
 
         const auto in = make_input_tri();
         VolumeSurfaceStats st;
-        const auto out = vm.surfaces_to_output(in, &st, false);
+        const auto out = vm.surfaces_to_output(in, &st, true);
         REQUIRE(out.triangles.size() == 1);
         CHECK(st.stage0_tri_sampled >= 1);
         CHECK(st.stage0_tri_proven_lip + st.stage0_tri_sampled == st.stage0_tri_checked);
-        CHECK(st.stage0_tri_unresolved >= 1);
-        CHECK(st.warnings() >= 1);
-        CHECK_THROWS(vm.surfaces_to_output(in, nullptr, true));
+        CHECK(st.stage0_tri_unresolved == 0);
+        CHECK(st.exact_vertices >= 2);
+        CHECK(st.warnings() == 0);
+
+        const auto& tv = out.triangles[0].v;
+        ExactPoint c_em{{Q(0), Q(0), Q(0)}};
+        for (const uint32_t u : tv) {
+            const ExactPoint pu = exact_point(out.vertices[u]);
+            for (int d = 0; d < 3; ++d) c_em[d] = c_em[d] + pu[d];
+        }
+        const Q third = Q(1) / Q(3);
+        for (int d = 0; d < 3; ++d) c_em[d] = c_em[d] * third;
+
+        VolumePoint q_em;
+        q_em.exact = std::make_shared<ExactPoint>(c_em);
+        q_em.position =
+            Eigen::Vector3d(c_em[0].to_double(), c_em[1].to_double(), c_em[2].to_double());
+        q_em.region = 0;
+        const auto back = vm.to_input({q_em});
+        REQUIRE(back.size() == 1);
+        const Eigen::Vector3d expected(
+            (Q(-23) / Q(180)).to_double(),
+            (Q(-23) / Q(180)).to_double(),
+            (Q(1) / Q(180)).to_double());
+        CHECK((back[0].position - expected).norm() < 1e-14);
+    }
+
+    SECTION(
+        "edge midpoint exceeding 8 tail terms promotes only its endpoints and re-checks triangle")
+    {
+        // Regression test for #958477: an edge midpoint fails Stage 0-tri at 8 tail terms while
+        // a neighbouring triangle shares those promoted corners with a third non-exact corner.
+        // Promoting the 8-term corners to VolumePoint::exact and re-checking resolves all
+        // triangles with 0 warnings while leaving the well-conditioned corner non-exact.
+        const double h = std::ldexp(1.0, -450);
+        const auto [sh, vh] = build_squashed(h);
+        VolumeMapOptions opt;
+        opt.certify = true;
+        VolumeMap vm(sh, vh, opt);
+        vm.build_all();
+        REQUIRE(vm.stats().built == 1);
+
+        const auto exact_vp = [](const Q& x, const Q& y, const Q& z) {
+            VolumePoint vp;
+            vp.exact = std::make_shared<ExactPoint>(ExactPoint{{x, y, z}});
+            vp.position = Eigen::Vector3d(x.to_double(), y.to_double(), z.to_double());
+            return vp;
+        };
+        // Triangle 0 = (p_a, p_b, p_c) in the squashed tet (p_a, p_b on x + y + z = 0, p_c at
+        // (-1/4, -1/4, -1/4) -> (-h, -h, -h)): edge midpoints (p_a, p_c) and (p_b, p_c) fail at
+        // 8 tail terms so p_a and p_b are promoted to VolumePoint::exact.
+        // Triangle 1 = (p_a, p_b, p_d) in the stationary identity tet (p_d = (1/5, 1/5, 1/5)):
+        // shares promoted corners p_a, p_b with non-exact corner p_d, exercising re-check with
+        // mixed exact + non-exact corners.
+        VolumeSurfaceMesh in;
+        in.vertices = {
+            exact_vp(Q(1) / Q(5), Q(-1) / Q(3), Q(2) / Q(15)),
+            exact_vp(Q(-1) / Q(3), Q(1) / Q(5), Q(2) / Q(15)),
+            exact_vp(Q(-1) / Q(4), Q(-1) / Q(4), Q(-1) / Q(4)),
+            exact_vp(Q(1) / Q(5), Q(1) / Q(5), Q(1) / Q(5)),
+        };
+        in.triangles.push_back({{{0, 1, 2}}, 0, 0});
+        in.triangles.push_back({{{1, 0, 3}}, 1, 0});
+
+        VolumeSurfaceStats st;
+        const auto out = vm.surfaces_to_output(in, &st, true);
+        REQUIRE(out.triangles.size() == 2);
+        CHECK(st.stage0_unresolved == 0);
+        CHECK(st.stage0_tri_unresolved == 0);
+        CHECK(st.warnings() == 0);
+        CHECK(st.exact_vertices == 2);
+
+        // Verify every output triangle's centroid and edge midpoints map back onto its source
+        // triangle's plane.
+        const Q half = Q(1) / Q(2);
+        const Q third = Q(1) / Q(3);
+        for (const auto& T : out.triangles) {
+            const auto& in_tri = in.triangles[T.sheet];
+            const ExactPoint a0 = exact_point(in.vertices[in_tri.v[0]]);
+            const ExactPoint b0 = exact_point(in.vertices[in_tri.v[1]]);
+            const ExactPoint c0 = exact_point(in.vertices[in_tri.v[2]]);
+            ExactPoint e1, e2, n0;
+            for (int d = 0; d < 3; ++d) {
+                e1[d] = b0[d] - a0[d];
+                e2[d] = c0[d] - a0[d];
+            }
+            n0[0] = e1[1] * e2[2] - e1[2] * e2[1];
+            n0[1] = e1[2] * e2[0] - e1[0] * e2[2];
+            n0[2] = e1[0] * e2[1] - e1[1] * e2[0];
+            const double n_norm =
+                std::sqrt((n0[0] * n0[0] + n0[1] * n0[1] + n0[2] * n0[2]).to_double());
+
+            const ExactPoint p0 = exact_point(out.vertices[T.v[0]]);
+            const ExactPoint p1 = exact_point(out.vertices[T.v[1]]);
+            const ExactPoint p2 = exact_point(out.vertices[T.v[2]]);
+            std::vector<VolumePoint> qs;
+            for (int si = 0; si < 4; ++si) {
+                ExactPoint sp;
+                for (int d = 0; d < 3; ++d) {
+                    if (si == 0)
+                        sp[d] = (p0[d] + p1[d] + p2[d]) * third;
+                    else if (si == 1)
+                        sp[d] = (p0[d] + p1[d]) * half;
+                    else if (si == 2)
+                        sp[d] = (p1[d] + p2[d]) * half;
+                    else
+                        sp[d] = (p2[d] + p0[d]) * half;
+                }
+                VolumePoint vp;
+                vp.exact = std::make_shared<ExactPoint>(sp);
+                vp.position =
+                    Eigen::Vector3d(sp[0].to_double(), sp[1].to_double(), sp[2].to_double());
+                vp.region = 0;
+                qs.push_back(std::move(vp));
+            }
+            const auto back = vm.to_input(qs);
+            REQUIRE(back.size() == qs.size());
+            for (const auto& bp : back) {
+                const ExactPoint bpq = exact_point(bp);
+                Q dist_num(0);
+                for (int d = 0; d < 3; ++d) dist_num = dist_num + n0[d] * (bpq[d] - a0[d]);
+                CHECK(std::abs(dist_num.to_double()) / n_norm < 1e-14);
+            }
+        }
+    }
+
+    SECTION(
+        "unmappable triangle sample still reports stage0_tri_unresolved and throws under strict")
+    {
+        // If an operation's inverse map fails for a triangle sample, exact promotion cannot rescue
+        // it: stage0_tri_unresolved must remain > 0 and strict mode must throw.
+        Scene sc = Scene::grid(3, 1, 3);
+        sc.start();
+        const auto done = random_run(sc, 3, 25);
+        REQUIRE(done[0] + done[1] + done[2] > 0);
+        VolumeHistory vh = sc.volume_history();
+        REQUIRE(vh.edits.size() >= 2);
+        // Corrupt the last non-empty edit so its inverse map fails during Stage 0-tri.
+        for (size_t k = vh.edits.size() / 2; k < vh.edits.size(); ++k) {
+            if (!vh.edits[k].tets.empty()) {
+                vh.edits[k].removed = {0};
+                vh.edits[k].added.clear();
+                vh.edits[k].added_regions.clear();
+            }
+        }
+        const VolumeMap bad_map(sc.surface_history(), vh, judge_options());
+        const auto in = planes_in_box({{2, 1.0}, {0, 1.5}, {1, 1.5}}, 0, 3, false);
+        VolumeSurfaceStats st;
+        bad_map.surfaces_to_output(in, &st, false);
+        CHECK(st.stage0_tri_unresolved > 0);
+        CHECK(st.warnings() >= st.stage0_tri_unresolved);
+        CHECK_THROWS(bad_map.surfaces_to_output(in, nullptr, true));
     }
 }
