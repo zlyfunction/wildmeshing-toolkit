@@ -110,10 +110,13 @@ struct VolumeSurfaceStats
     /// the exact checks done again for vertices given more terms since (by stage 1 or 2).
     size_t stage0_checked = 0, stage0_exact = 0, stage0_rechecked = 0;
     /// Output triangles checked for interior accuracy under the inverse volume map (stage 0):
-    /// every triangle with a non-exact corner; those not already proven by the per-triangle
-    /// Lipschitz bound (`delta * lip_bound <= acc_d`) whose centroid and edge midpoints are
-    /// checked exactly.
-    size_t stage0_tri_checked = 0, stage0_tri_exact = 0;
+    /// every triangle with a non-exact corner (`stage0_tri_checked`), partitioned into those
+    /// strictly proven over the entire triangle by the per-triangle Lipschitz bound
+    /// (`stage0_tri_proven_lip`, where `delta * lip_bound <= acc_d`) and those checked only by the
+    /// 4-sample check of centroid + 3 edge midpoints (`stage0_tri_sampled`), of which
+    /// `stage0_tri_exact` needed exact GMP evaluation after the fast double-double interval pass.
+    size_t stage0_tri_checked = 0, stage0_tri_proven_lip = 0, stage0_tri_sampled = 0,
+           stage0_tri_exact = 0;
     /// Output triangles with zero area (or repeated corners) in doubles alone (without their
     /// expansion tails), and output vertices sharing identical double coordinates with an earlier
     /// vertex (separated only by their tails). Both are 0 in the certified exact geometry

@@ -8510,7 +8510,10 @@ VolumeSurfaceMesh VolumeMap::map_surfaces(
                     const auto& tv = out.triangles[ti].v;
                     if (!u_has_rem[tv[0]] && !u_has_rem[tv[1]] && !u_has_rem[tv[2]]) continue;
                     ++st.stage0_tri_checked;
-                    if (tri_proven_by_lip(ti)) continue;
+                    if (tri_proven_by_lip(ti)) {
+                        ++st.stage0_tri_proven_lip;
+                        continue;
+                    }
                     const double L = tri_lip[ti];
                     if (std::isfinite(L)) {
                         // Check if extending corners up to kMaxCertTerms can strictly prove ti.
@@ -8538,11 +8541,15 @@ VolumeSurfaceMesh VolumeMap::map_surfaces(
                                 }
                                 if (!moved_any) break;
                             }
-                            if (tri_proven_by_lip(ti)) continue;
+                            if (tri_proven_by_lip(ti)) {
+                                ++st.stage0_tri_proven_lip;
+                                continue;
+                            }
                         }
                     }
                     pending_tris.push_back(ti);
                 }
+                st.stage0_tri_sampled += pending_tris.size();
                 std::vector<size_t> tri_ext;
                 if (!pending_tris.empty()) {
                     // Build deduplicated sample points (triangle centroids + unique edge midpoints

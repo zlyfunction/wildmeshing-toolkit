@@ -1652,6 +1652,8 @@ TEST_CASE("volume-surfaces-stage0-certifies-triangle-interior", "[volume_surface
         REQUIRE(out.triangles.size() == 1);
         CHECK(st.warnings() == 0);
         CHECK(st.stage0_tri_checked >= 1);
+        CHECK(st.stage0_tri_proven_lip >= 1);
+        CHECK(st.stage0_tri_proven_lip + st.stage0_tri_sampled == st.stage0_tri_checked);
         CHECK(st.stage0_tri_unresolved == 0);
 
         // Evaluate the exact centroid of the emitted output triangle (using position + tail only,
@@ -1673,7 +1675,7 @@ TEST_CASE("volume-surfaces-stage0-certifies-triangle-interior", "[volume_surface
         const auto back = vm.to_input({q_em});
         REQUIRE(back.size() == 1);
 
-        // Expected source centroid: ((-1/5 - 1/3 - 1/4)/3? exact average of p_a, p_b, p_c).
+        // Expected source centroid: (p_a + p_b + p_c) / 3, where
         // p_a + p_b + p_c = (-2/15 - 1/4, -2/15 - 1/4, 4/15 - 1/4) = (-23/60, -23/60, 1/60).
         const Eigen::Vector3d expected(
             (Q(-23) / Q(180)).to_double(),
@@ -1702,6 +1704,8 @@ TEST_CASE("volume-surfaces-stage0-certifies-triangle-interior", "[volume_surface
         VolumeSurfaceStats st;
         const auto out = vm.surfaces_to_output(in, &st, false);
         REQUIRE(out.triangles.size() == 1);
+        CHECK(st.stage0_tri_sampled >= 1);
+        CHECK(st.stage0_tri_proven_lip + st.stage0_tri_sampled == st.stage0_tri_checked);
         CHECK(st.stage0_tri_unresolved >= 1);
         CHECK(st.warnings() >= 1);
         CHECK_THROWS(vm.surfaces_to_output(in, nullptr, true));

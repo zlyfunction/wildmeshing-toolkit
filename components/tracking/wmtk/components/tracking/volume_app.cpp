@@ -700,6 +700,8 @@ void map_volume_surfaces(
         {"stage0_exact", st.stage0_exact},
         {"stage0_rechecked", st.stage0_rechecked},
         {"stage0_tri_checked", st.stage0_tri_checked},
+        {"stage0_tri_proven_lip", st.stage0_tri_proven_lip},
+        {"stage0_tri_sampled", st.stage0_tri_sampled},
         {"stage0_tri_exact", st.stage0_tri_exact},
         {"degenerate_in_doubles", st.degenerate_in_doubles},
         {"duplicate_vertices_in_doubles", st.duplicate_vertices_in_doubles},

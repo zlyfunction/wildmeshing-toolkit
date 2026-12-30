@@ -1073,11 +1073,12 @@ the one it ends at.
     carries a rigorous per-operation inverse Lipschitz bound (`lip_bound`, computed from exact
     Frobenius norms of every affine piece, set to infinity near moving boundaries or failed ops),
     and whenever `delta_T * lip_bound <= acc_d` holds (extending violating corners up to 8 terms
-    if needed), every interior point of the emitted triangle is proven within `source_accuracy`.
-    Triangles whose bound is infinite or too large for 8 terms check their centroid and three
-    edge midpoints through the same fast double-double interval pass, falling back to exact
-    4-sample certification (`stage0_tri_exact`) only for flagged triangles, extending all three
-    corners until all four samples pass or counting `stage0_tri_unresolved` at 8 terms. Most output vertices
+    if needed), every interior point of the emitted triangle is proven within `source_accuracy`
+    (`stage0_tri_proven_lip`). Triangles whose bound is infinite or too large for 8 terms
+    (`stage0_tri_sampled`) check their centroid and three edge midpoints through the same fast
+    double-double interval pass, falling back to exact 4-sample certification (`stage0_tri_exact`)
+    only for flagged triangles, extending all three corners until all four samples pass or
+    counting `stage0_tri_unresolved` at 8 terms. Most output vertices
     lie on the boundary of the pieces they were cut at, where the bounds cannot pick a piece:
     the pass goes by every piece its bounds cannot rule out -- the cones from a patch's centre,
     the cap's pieces, a decomposition's corners, the tets the point may be in -- to the union
